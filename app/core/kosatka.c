@@ -1,0 +1,821 @@
+/* SPDX-License-Identifier: MPL-2.0
+ * Kosatka, the instrument: sound, panel logic and screen. kos_render runs in the audio interrupt, everything else in
+ * the main loop. What they share: the grid (single cells written whole; a whole grid replaced only under k.busy, when
+ * the interrupt leaves the frame for its next block) and single volatile values. */
+#include "kosatka.h"
+#include "kos_font.h"
+#include "kos_sin.h"
+#include "kos_examples.h"
+
+#if defined(KOS_FM1) && !defined(PLAT_HOST)
+#define KOS_POOL __attribute__((section(".pool")))   /* fm1-base's region for big zeroed buffers (plat.h PLAT_POOL) */
+#else
+#define KOS_POOL
+#endif
+
+#define NPRESET (KOS_NEX + KOS_SLOTS)
+#define NUNDO 8u
+enum { LAY_UP, LAY_LOW, LAY_NUM };
+
+void (*kos_midi)(uint8_t st, uint8_t d1, uint8_t d2);
+
+static struct {
+    orca_t o;
+    kos_settings_t set;
+    kos_slots_t slots;
+    volatile uint8_t play, busy, hush, step;
+    volatile uint32_t bpm;
+    int x, y, ax, ay, vx, vy;                /* the cursor, the selection's other corner (ax < 0: none), the view */
+    uint8_t sel, layer, last_layer, dirty, want_save;
+    char undo[NUNDO][KOS_CELLS];
+    uint32_t undo_at, undo_n;
+    char clip[KOS_CELLS];
+    int cw, ch;                              /* the clipboard's size, 0: empty */
+    char msg[64];
+    uint32_t msg_until, now;
+} k KOS_POOL;
+
+orca_t *kos_grid(void) { return &k.o; }
+int kos_playing(void) { return k.play; }
+const kos_settings_t *kos_settings(void) { return &k.set; }
+const kos_slots_t *kos_slots(void) { return &k.slots; }
+
+/* ------------------------------------------------------------------ text --- */
+static uint32_t slen(const char *s) { uint32_t n = 0; while (s[n]) n++; return n; }
+static void cat(char *d, uint32_t max, const char *s)
+{
+    uint32_t n = slen(d);
+    while (*s && n + 1u < max)
+        d[n++] = *s++;
+    d[n] = 0;
+}
+static void cat_num(char *d, uint32_t max, uint32_t v)
+{
+    char t[11];
+    int i = 10;
+    t[i] = 0;
+    do
+        t[--i] = (char)('0' + v % 10u);
+    while (v /= 10u);
+    cat(d, max, t + i);
+}
+static void say(const char *a) { k.msg[0] = 0; cat(k.msg, sizeof k.msg, a); k.msg_until = k.now + 1500u; }
+void kos_say(const char *a, const char *b) { say(a); cat(k.msg, sizeof k.msg, " "); cat(k.msg, sizeof k.msg, b); }
+static void say_num(const char *a, uint32_t v) { say(a); cat(k.msg, sizeof k.msg, " "); cat_num(k.msg, sizeof k.msg, v); }
+
+static const char *const PORT_NAME[] = {
+    "výstup", "a", "b", "tempo", "modulo", "x", "y", "délka", "vstup", "drží", "krok", "název", "čte", "pozice",
+    "hodnota", "pole", "od", "do", "čte teď", "úderů", "z kroků", "cíl", "kanál", "oktáva", "nota", "síla", "knob",
+    "jemně", "hrubě"};
+static const char *const OP_HELP[26] = {
+    "sečte a + b", "rozdíl a, b", "počítá dokola", "hvězdička v rytmu", "běží doprava", "hvězdička, když a = b",
+    "zapíše řádek jinam", "zastaví, co je pod ním", "přičítá krok", "přenese znak dolů", "přečte víc proměnných",
+    "menší z a, b", "násobí a x b", "běží nahoru", "přečte znak odjinud", "zapíše do pole", "přečte řádek odjinud",
+    "náhoda od do", "běží dolů", "vybere znak z řady", "euklidovský rytmus", "proměnná", "běží doleva",
+    "zapíše znak jinam", "přenese znak doprava", "plynule dojede k cíli"};
+static const char *help(char c)
+{
+    if (c >= 'a' && c <= 'z')
+        return OP_HELP[c - 'a'];
+    if (c >= 'A' && c <= 'Z')
+        return OP_HELP[c - 'A'];
+    return c == '*' ? "teď! spustí sousedy" : c == '#' ? "poznámka, konec je #" : c == ':' ? "nota: kanál oktáva tón"
+         : c == '%' ? "nota jednohlasně" : c == '!' ? "CC: kanál knob hodnota" : c == '?' ? "ohyb tónu" : 0;
+}
+
+/* ----------------------------------------------------------------- sound --- */
+#define NV 12u
+#define SR KOS_SR
+typedef struct { float ratio, index, attack, decay, gain; uint8_t held; } timbre_t;   /* held: it sounds as long as the note */
+static const timbre_t TIM[8] = {
+    {3.51f, 2.2f, 0.004f, 1.9f, 0.20f, 0}, {1.0f, 1.8f, 0.004f, 1.1f, 0.26f, 0}, {0.5f, 2.4f, 0.008f, 0.9f, 0.42f, 0},
+    {2.005f, 0.7f, 0.5f, 2.4f, 0.15f, 1}, {7.02f, 1.1f, 0.003f, 1.5f, 0.13f, 0}, {1.003f, 0.55f, 0.9f, 3.0f, 0.17f, 1},
+    {0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0}};
+typedef struct {
+    uint8_t on, kind, ch, stage;             /* kind 0 FM, 1 kick, 2 hat; stage 0 attack, 1 hold, 2 fall */
+    uint32_t age;
+    float pc, pm, ic, im;                    /* the phases and their steps, in cycles */
+    float env, peak, up, fall, idx, idx_to, idx_k;
+    int32_t hold;                            /* samples left before the fall */
+    float bend;
+} voice_t;
+static voice_t v[NV] KOS_POOL;
+static struct { uint8_t on, ch, note; int32_t left; } off[32] KOS_POOL;   /* MIDI note-offs owed */
+static uint32_t age, noise = 1;
+static float until;                          /* samples to the next frame */
+
+static float sine(float c)                   /* c in cycles, any sign within +-64 */
+{
+    float f = (c + 64.0f) * 1024.0f;
+    uint32_t i = (uint32_t)f;
+    f -= (float)i;
+    i &= 1023u;
+    return kos_sin[i] + (kos_sin[i + 1u] - kos_sin[i]) * f;
+}
+static float note_hz(int n)
+{
+    static const float S[12] = {8.1757989f, 8.6619572f, 9.1770240f, 9.7227182f, 10.3008612f, 10.9133822f, 11.5623257f,
+                                12.2498574f, 12.9782718f, 13.75f, 14.5676175f, 15.4338532f};
+    return S[n % 12] * (float)(1u << (n / 12));
+}
+static void midi_out(uint8_t st, uint8_t a, uint8_t b) { if (kos_midi) kos_midi(st, a, b); }
+
+static void note_start(const kos_ev_t *e, float frame)   /* frame: samples a grid frame lasts */
+{
+    const timbre_t *T = &TIM[e->ch & 7u];
+    voice_t *w = &v[0];
+    uint32_t i, kind = (e->ch & 7u) == 6u ? 1u : (e->ch & 7u) == 7u ? 2u : 0u;
+    float len = (float)e->len * frame, vel = (float)e->b / 127.0f;
+    for (i = 0; i < 32u; i++)                /* MIDI: the same note again ends the one before */
+        if (off[i].on && off[i].ch == e->ch && (off[i].note == e->a || e->kind == EV_MONO)) {
+            midi_out((uint8_t)(0x80u | e->ch), off[i].note, 0);
+            off[i].on = 0;
+        }
+    if (!e->b)
+        return;
+    for (i = 0; i < 32u; i++)
+        if (!off[i].on) {
+            off[i].on = 1;
+            off[i].ch = e->ch;
+            off[i].note = e->a;
+            off[i].left = (int32_t)(len < 900.0f ? 900.0f : len - 200.0f);
+            midi_out((uint8_t)(0x90u | e->ch), e->a, e->b);
+            break;
+        }
+    for (i = 0; i < NV; i++) {
+        if (e->kind == EV_MONO && v[i].on && v[i].ch == e->ch) {
+            v[i].stage = 2;
+            v[i].fall = 0.0015f;
+        }
+        if (!v[i].on) {                      /* a free voice, else the oldest */
+            if (w->on)
+                w = &v[i];
+        } else if (w->on && v[i].age < w->age)
+            w = &v[i];
+    }
+    if (len < 0.05f * SR)
+        len = 0.05f * SR;
+    w->on = 1;
+    w->kind = (uint8_t)kind;
+    w->ch = e->ch;
+    w->stage = 0;
+    w->age = ++age;
+    w->pc = w->pm = 0.0f;
+    if (kind == 1u) {
+        w->ic = 150.0f / SR;
+        w->env = w->peak = 0.58f * vel;
+        w->stage = 2;
+        w->fall = 1.0f / (0.06f * SR);
+        return;
+    }
+    if (kind == 2u) {
+        w->env = w->peak = 0.28f * vel;
+        w->pm = 0.0f;
+        w->stage = 2;
+        w->fall = 1.0f / (0.014f * SR);
+        return;
+    }
+    w->ic = note_hz(e->a) / SR;
+    w->im = w->ic * T->ratio;
+    w->peak = T->gain * vel;
+    w->env = 0.0f;
+    w->idx = T->index * (float)k.set.tone * (0.25f / 6.2831853f);   /* in cycles */
+    if (w->im > 0.45f)                       /* no modulator past the top */
+        w->idx = 0.0f;
+    if (T->held) {
+        float a = T->attack * SR < len ? T->attack * SR : len;
+        w->up = w->peak / a;
+        w->hold = (int32_t)len;
+        w->fall = 4.0f / (T->decay * SR);
+        w->idx_to = w->idx;
+        w->idx *= 0.3f;
+        w->idx_k = 1.0f / (0.5f * a + 0.2f * len + 1.0f);
+    } else {
+        float l = len / SR < 3.0f ? len / SR : 3.0f;
+        w->up = w->peak / (T->attack * SR);
+        w->hold = 0;
+        w->fall = 4.0f / ((T->decay + l) * SR);
+        w->idx_to = w->idx * 0.1f;
+        w->idx_k = 5.0f / (T->decay * SR);
+    }
+}
+
+static void voice_run(voice_t *w, float *d, uint32_t n)
+{
+    uint32_t i;
+    for (i = 0; i < n; i++) {
+        float s;
+        if (w->stage == 0) {
+            w->env += w->up;
+            if (w->env >= w->peak) {
+                w->env = w->peak;
+                w->stage = 1;
+            }
+        } else if (w->stage == 2)
+            w->env -= w->env * w->fall;
+        if (w->stage < 2 && --w->hold <= 0 && w->stage == 1)
+            w->stage = 2;
+        if (w->kind == 0) {
+            w->idx += (w->idx_to - w->idx) * w->idx_k;
+            s = sine(w->pc + w->idx * sine(w->pm));
+            w->pm += w->im;
+            if (w->pm >= 1.0f)
+                w->pm -= 1.0f;
+        } else if (w->kind == 1) {
+            w->ic += (43.0f / SR - w->ic) * 0.0011f;
+            s = sine(w->pc);
+        } else {
+            float x;
+            noise = noise * 1664525u + 1013904223u;
+            x = (float)(int32_t)noise * (1.0f / 2147483648.0f);
+            s = x - w->pm;                   /* a bright noise: its low end taken out */
+            w->pm += s * 0.55f;
+        }
+        w->pc += w->ic;
+        if (w->pc >= 1.0f)
+            w->pc -= 1.0f;
+        d[i] += s * w->env;
+    }
+    if (w->stage == 2 && w->env < 0.00004f)
+        w->on = 0;
+}
+
+/* a hall: two diffusers into four delay lines that feed each other */
+static const uint16_t RL[4] = {2311, 2777, 3191, 3767}, RA[2] = {347, 557};
+static float rd[4][3767] KOS_POOL, ra[2][557] KOS_POOL, rf[4];
+static uint16_t ri[4], rj[2];
+static float wet_now;
+static void reverb(const float *in, float *lr, uint32_t n, float wet)
+{
+    static const float G[4] = {0.904f, 0.886f, 0.870f, 0.849f};   /* about 3.6 s to fall 60 dB */
+    uint32_t i, j;
+    for (i = 0; i < n; i++) {
+        float x = in[i] * 0.5f, a[4], h;
+        wet_now += (wet - wet_now) * 0.001f;
+        for (j = 0; j < 2u; j++) {
+            float b = ra[j][rj[j]], y = b - 0.6f * x;
+            ra[j][rj[j]] = x + 0.6f * y;
+            if (++rj[j] >= RA[j])
+                rj[j] = 0;
+            x = y;
+        }
+        for (j = 0; j < 4u; j++)
+            a[j] = rd[j][ri[j]];
+        h = (a[0] + a[1] + a[2] + a[3]) * 0.5f;
+        for (j = 0; j < 4u; j++) {
+            float f = x + (a[j] - h) * G[j];
+            rf[j] += (f - rf[j]) * 0.45f;    /* the walls take the top off */
+            f = rf[j];
+            rd[j][ri[j]] = f > -1e-12f && f < 1e-12f ? 0.0f : f;   /* no denormals */
+            if (++ri[j] >= RL[j])
+                ri[j] = 0;
+        }
+        lr[2u * i] = in[i] + (a[0] - a[2]) * wet_now;
+        lr[2u * i + 1u] = in[i] + (a[1] - a[3]) * wet_now;
+    }
+}
+
+static void frame_now(float frame)
+{
+    uint32_t i;
+    orca_step(&k.o);
+    for (i = 0; i < k.o.nev; i++) {
+        const kos_ev_t *e = &k.o.ev[i];
+        if (e->kind <= EV_MONO)
+            note_start(e, frame);
+        else if (e->kind == EV_CC)
+            midi_out((uint8_t)(0xB0u | e->ch), (uint8_t)(64u + e->a > 127u ? 127u : 64u + e->a), e->b);
+        else
+            midi_out((uint8_t)(0xE0u | e->ch), e->a, e->b);
+    }
+}
+static void let_go(void)                     /* every voice fades, every MIDI note ends */
+{
+    uint32_t i;
+    for (i = 0; i < NV; i++) {
+        v[i].stage = 2;
+        if (v[i].fall < 0.0008f)
+            v[i].fall = 0.0008f;
+    }
+    for (i = 0; i < 32u; i++)
+        if (off[i].on) {
+            midi_out((uint8_t)(0x80u | off[i].ch), off[i].note, 0);
+            off[i].on = 0;
+        }
+}
+void kos_panic(void)
+{
+    uint32_t i, j;
+    k.play = 0;
+    let_go();
+    for (i = 0; i < NV; i++)
+        v[i].on = 0;
+    for (j = 0; j < 4u; j++) {
+        rf[j] = 0;
+        for (i = 0; i < 3767u; i++)
+            rd[j][i] = 0;
+    }
+}
+
+#define CHUNK 64u
+void kos_render(float *lr, uint32_t n)
+{
+    static float dry[CHUNK];
+    uint32_t i, m;
+    if (k.hush) {
+        k.hush = 0;
+        let_go();
+    }
+    while (n) {
+        float frame = SR * 15.0f / (float)k.bpm;   /* four frames a beat */
+        m = n < CHUNK ? n : CHUNK;
+        if (k.step && !k.play && !k.busy) {
+            k.step = 0;
+            frame_now(frame);
+        }
+        if (k.play) {
+            if (until < 1.0f) {
+                if (!k.busy) {               /* the main loop is replacing the grid: at the next block */
+                    frame_now(frame);
+                    until += frame;
+                }
+            }
+            if (until >= 1.0f && until < (float)m)
+                m = (uint32_t)until;
+            if (until >= 1.0f)
+                until -= (float)m;
+        }
+        for (i = 0; i < m; i++)
+            dry[i] = 0.0f;
+        for (i = 0; i < NV; i++)
+            if (v[i].on)
+                voice_run(&v[i], dry, m);
+        reverb(dry, lr, m, (float)k.set.rev * 0.055f);
+        for (i = 0; i < 2u * m; i++) {       /* a soft ceiling */
+            float s = lr[i];
+            s = s > 1.5f ? 1.5f : s < -1.5f ? -1.5f : s;
+            lr[i] = s - s * s * s * (4.0f / 27.0f);
+        }
+        for (i = 0; i < 32u; i++)
+            if (off[i].on && (off[i].left -= (int32_t)m) <= 0) {
+                midi_out((uint8_t)(0x80u | off[i].ch), off[i].note, 0);
+                off[i].on = 0;
+            }
+        lr += 2u * m;
+        n -= m;
+    }
+}
+
+/* ----------------------------------------------------------------- edits --- */
+static void mark(void)                       /* the grid as it is now, for LFO (undo) */
+{
+    uint32_t i;
+    for (i = 0; i < KOS_CELLS; i++)
+        k.undo[k.undo_at][i] = k.o.g[i];
+    k.undo_at = (k.undo_at + 1u) % NUNDO;
+    if (k.undo_n < NUNDO)
+        k.undo_n++;
+    k.dirty = 1;
+}
+static void ports_clear(void)
+{
+    uint32_t i;
+    for (i = 0; i < KOS_CELLS; i++)
+        k.o.port[i].op = 0;
+}
+static void box(int *x0, int *y0, int *x1, int *y1)
+{
+    int ax = k.ax < 0 ? k.x : k.ax, ay = k.ax < 0 ? k.y : k.ay;
+    *x0 = ax < k.x ? ax : k.x;
+    *x1 = ax < k.x ? k.x : ax;
+    *y0 = ay < k.y ? ay : k.y;
+    *y1 = ay < k.y ? k.y : ay;
+}
+static void unselect(void) { k.ax = -1; k.sel = 0; }
+static void move_to(int x, int y)
+{
+    k.x = x < 0 ? 0 : x >= KOS_W ? KOS_W - 1 : x;
+    k.y = y < 0 ? 0 : y >= KOS_H ? KOS_H - 1 : y;
+}
+static void write(char c, int follow)
+{
+    int x, y, x0, y0, x1, y1, one = k.ax < 0;
+    mark();
+    box(&x0, &y0, &x1, &y1);
+    for (y = y0; y <= y1; y++)
+        for (x = x0; x <= x1; x++) {
+            k.o.port[y * KOS_W + x].op = 0;
+            k.o.g[y * KOS_W + x] = c;
+        }
+    if (one && follow && c != '.')
+        move_to(k.x + 1, k.y);
+    unselect();
+}
+static void copy(void)
+{
+    int x, y, x0, y0, x1, y1;
+    box(&x0, &y0, &x1, &y1);
+    k.cw = x1 - x0 + 1;
+    k.ch = y1 - y0 + 1;
+    for (y = 0; y < k.ch; y++)
+        for (x = 0; x < k.cw; x++)
+            k.clip[y * k.cw + x] = orca_at(&k.o, x0 + x, y0 + y);
+    unselect();
+    say("Zkopírováno");
+}
+static void paste(void)
+{
+    int x, y;
+    if (!k.cw) {
+        say("Nic není zkopírované");
+        return;
+    }
+    mark();
+    k.busy = 1;
+    for (y = 0; y < k.ch && k.y + y < KOS_H; y++)
+        for (x = 0; x < k.cw && k.x + x < KOS_W; x++)
+            k.o.g[(k.y + y) * KOS_W + k.x + x] = k.clip[y * k.cw + x];
+    ports_clear();
+    k.busy = 0;
+    unselect();
+}
+static void undo(void)
+{
+    uint32_t i;
+    if (!k.undo_n) {
+        say("Není co vrátit");
+        return;
+    }
+    k.undo_n--;
+    k.undo_at = (k.undo_at + NUNDO - 1u) % NUNDO;
+    k.busy = 1;
+    for (i = 0; i < KOS_CELLS; i++)
+        k.o.g[i] = k.undo[k.undo_at][i];
+    ports_clear();
+    k.busy = 0;
+}
+static void load_preset(uint32_t p)
+{
+    uint32_t i, rng = k.o.rng;
+    int empty = 0;
+    k.set.preset = (uint8_t)p;
+    k.busy = 1;
+    if (p < KOS_NEX) {
+        orca_load(&k.o, kos_examples[p].text);
+        k.bpm = kos_examples[p].bpm;
+    } else {
+        const kos_slot_t *s = &k.slots.s[p - KOS_NEX];
+        orca_clear(&k.o);
+        empty = s->used != 1u;
+        if (!empty) {
+            char row[KOS_CELLS + KOS_H + 1];   /* through orca_load: whatever the flash holds becomes a legal grid */
+            uint32_t n = 0;
+            for (i = 0; i < KOS_CELLS; i++) {
+                row[n++] = s->g[i] && s->g[i] != '\n' ? s->g[i] : '.';
+                if (i % KOS_W == KOS_W - 1u)
+                    row[n++] = '\n';
+            }
+            row[n] = 0;
+            orca_load(&k.o, row);
+            k.bpm = s->bpm < 20u ? 120u : s->bpm;
+        }
+    }
+    k.o.rng = rng;
+    if (!k.play) {                           /* once through, so the screen shows what reads what */
+        orca_step(&k.o);
+        k.o.frame = 0;
+        k.o.nev = 0;
+    }
+    k.busy = 0;
+    k.undo_n = 0;
+    k.dirty = 0;
+    unselect();
+    move_to(1, empty ? 3 : 0);
+}
+static void save(void)
+{
+    uint32_t i, p = k.set.preset;
+    if (p < KOS_NEX) {                       /* an example: into the first free place of the player's own */
+        for (i = 0; i < KOS_SLOTS && k.slots.s[i].used == 1u; i++)
+            ;
+        if (i == KOS_SLOTS) {
+            say("Plno: PRESET vyber místo");
+            return;
+        }
+        p = KOS_NEX + i;
+    }
+    {
+        kos_slot_t *s = &k.slots.s[p - KOS_NEX];
+        s->used = 1;
+        s->bpm = (uint8_t)k.bpm;
+        for (i = 0; i < KOS_CELLS; i++)
+            s->g[i] = k.o.g[i];
+    }
+    k.set.preset = (uint8_t)p;
+    k.want_save = 1;
+}
+int kos_want_save(void) { int w = k.want_save; k.want_save = 0; return w; }
+void kos_saved(int ok)
+{
+    if (ok) {
+        k.dirty = 0;
+        say_num("Uloženo: moje", k.set.preset - KOS_NEX + 1u);
+    } else
+        say("ULOŽENÍ SE NEPOVEDLO");
+}
+
+void kos_init(const kos_settings_t *set, const kos_slots_t *slots)
+{
+    uint32_t i, j;
+    k.play = k.busy = k.hush = k.step = 0;
+    k.now = k.msg_until = 0;
+    k.cw = k.ch = 0;
+    k.layer = k.last_layer = LAY_UP;
+    k.want_save = 0;
+    k.vx = k.vy = 0;
+    k.o.rng = 0x2545F491u;
+    until = 0.0f;
+    if (set && set->magic == KOS_SET_MAGIC && set->preset < NPRESET && set->tone <= 12u && set->rev <= 10u)
+        k.set = *set;
+    else {
+        k.set.magic = KOS_SET_MAGIC;
+        k.set.preset = 1;
+        k.set.tone = 4;
+        k.set.rev = 5;
+        k.set.zoom = 0;
+        k.set.follow = 1;
+    }
+    k.slots.magic = KOS_SLOT_MAGIC;
+    for (i = 0; i < KOS_SLOTS; i++) {
+        kos_slot_t *d = &k.slots.s[i];
+        if (slots && slots->magic == KOS_SLOT_MAGIC) {
+            *d = slots->s[i];
+            continue;
+        }
+        d->used = d->bpm = d->rsv[0] = d->rsv[1] = 0;
+        for (j = 0; j < KOS_CELLS; j++)
+            d->g[j] = '.';
+    }
+    k.bpm = 120;
+    load_preset(k.set.preset);
+}
+
+/* ----------------------------------------------------------------- panel --- */
+static const uint8_t WK[16] = {0, 2, 4, 6, 7, 9, 11, 12, 14, 16, 18, 19, 21, 23, 24, 26},
+                     BK[11] = {1, 3, 5, 8, 10, 13, 15, 17, 20, 22, 25};
+/* what a key types in this layer; 1..4 the arrows (left, up, down, right), 0 nothing, 5 the layer key */
+static char key_char(int key)
+{
+    static const char NUM[16] = {'.', '*', '#', ':', '%', '!', '?', 0, 0, 0, 0, 0, 1, 2, 3, 4};
+    int i;
+    for (i = 0; i < 11; i++)
+        if (BK[i] == key)
+            return i == 10 ? 5 : (char)((k.layer == LAY_NUM ? '0' : k.layer == LAY_LOW ? 'a' : 'A') + i);
+    for (i = 0; i < 16; i++)
+        if (WK[i] == key)
+            return k.layer == LAY_NUM ? NUM[i] : (char)((k.layer == LAY_LOW ? 'a' : 'A') + 10 + i);
+    return 0;
+}
+void kos_key(int key)
+{
+    char c = key_char(key);
+    switch (c) {
+    case 0: break;
+    case 1: move_to(k.x - 1, k.y); break;
+    case 2: move_to(k.x, k.y - 1); break;
+    case 3: move_to(k.x, k.y + 1); break;
+    case 4: move_to(k.x + 1, k.y); break;
+    case 5:
+        if (k.layer == LAY_NUM)
+            k.layer = k.last_layer;
+        else {
+            k.last_layer = k.layer;
+            k.layer = LAY_NUM;
+        }
+        break;
+    default: write(c, k.set.follow); break;
+    }
+}
+void kos_button(int b)
+{
+    switch (b) {
+    case K_FX: write('*', k.set.follow); break;
+    case K_SEL:
+        k.sel = !k.sel;
+        k.ax = k.sel ? k.x : -1;
+        k.ay = k.y;
+        break;
+    case K_ENV: write('.', 0); break;
+    case K_LFO: undo(); break;
+    case K_EDIT: copy(); break;
+    case K_GLO: paste(); break;
+    case K_HOME: k.set.zoom = !k.set.zoom; break;
+    case K_SAVE: save(); break;
+    case K_ARP:
+        k.o.frame = 0;
+        say("Počítadlo od nuly");
+        break;
+    case K_SEQ:                              /* one frame, with its notes */
+        if (k.play) {
+            k.play = 0;
+            k.hush = 1;
+        } else
+            k.step = 1;
+        break;
+    case K_PLAY:
+        if (k.play) {
+            k.play = 0;
+            k.hush = 1;
+        } else {
+            until = 0.0f;
+            k.play = 1;
+        }
+        break;
+    case K_REC:
+        k.set.follow = !k.set.follow;
+        say(k.set.follow ? "Kurzor jde po znaku dál" : "Kurzor zůstává");
+        break;
+    case K_OCTDN: k.layer = k.last_layer = LAY_LOW; break;
+    case K_OCTUP: k.layer = k.last_layer = LAY_UP; break;
+    default: break;
+    }
+}
+static int lim(int a, int lo, int hi) { return a < lo ? lo : a > hi ? hi : a; }
+void kos_enc(int e, int d)
+{
+    static const char S[] = ".0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ*:#";
+    int i, n = (int)sizeof S - 1;
+    char c;
+    if (!d)
+        return;
+    switch (e) {
+    case KE_SELECT: k.bpm = (uint32_t)lim((int)k.bpm + 2 * d, 20, 240); say_num("Tempo", k.bpm); break;
+    case KE_ALGO: k.set.tone = (uint8_t)lim(k.set.tone + d, 0, 12); say_num("Barva", k.set.tone); break;
+    case KE_PRESET: load_preset((k.set.preset + (d > 0 ? 1u : NPRESET - 1u)) % NPRESET); break;
+    case KE_K1: move_to(k.x + d, k.y); break;
+    case KE_K2: move_to(k.x, k.y + d); break;
+    case KE_K3:
+        c = orca_at(&k.o, k.x, k.y);
+        if (c >= 'a' && c <= 'z')
+            c = (char)(c - 32);
+        for (i = n - 1; i > 0 && S[i] != c; i--)
+            ;
+        c = S[((i + d) % n + n) % n];
+        if (k.layer == LAY_LOW && c >= 'A' && c <= 'Z')
+            c = (char)(c + 32);
+        write(c, 0);
+        break;
+    case KE_K4: k.set.rev = (uint8_t)lim(k.set.rev + d, 0, 10); say_num("Dozvuk", k.set.rev); break;
+    default: break;
+    }
+}
+uint32_t kos_lit_buttons(void)
+{
+    return (k.sel ? 1u << K_SEL : 0u) | (k.set.zoom ? 1u << K_HOME : 0u) | (k.dirty ? 1u << K_SAVE : 0u)
+           | (k.play ? 1u << K_PLAY : 0u) | (k.set.follow ? 1u << K_REC : 0u)
+           | (k.layer == LAY_LOW ? 1u << K_OCTDN : 0u) | (k.layer == LAY_UP ? 1u << K_OCTUP : 0u);
+}
+uint32_t kos_lit_keys(void)
+{
+    uint32_t i, m = 0;
+    if (k.layer == LAY_NUM)
+        for (i = 0; i < KOS_NKEYS; i++)
+            if (key_char((int)i))
+                m |= 1u << i;
+    return m;
+}
+
+/* ---------------------------------------------------------------- screen --- */
+const uint32_t kos_rgb[PC_N] = {0x061214, 0x24474B, 0xF2EAD8, 0xFF9A5C, 0x79CFC6, 0xFFFFFF, 0x5C8A8A, 0xF4702A, 0x1D5A62,
+                                0x0D4A52};
+void kos_tick_ui(uint32_t ms) { k.now = ms; }
+
+void kos_glyph(uint8_t g, uint8_t r[10])
+{
+    uint32_t i;
+    for (i = 0; i < 10u; i++)
+        r[i] = g < 95u + KOS_EXTRA ? kos_font[g][i] : 0;
+    if (g == GL_DOT)
+        r[5] = 0x10;
+    if (g == GL_PORT)
+        r[4] = r[5] = 0x30;
+}
+/* UTF-8 text into a row of cells from column x; what does not fit is cut */
+static void put_text(kos_cell_t *row, int x, const char *s, int fg)
+{
+    while (*s && x < KOS_W) {
+        uint32_t c = (uint8_t)*s++, g = 0, i;
+        if (c >= 0xC0u && *s) {
+            c = (c & 0x1Fu) << 6 | ((uint8_t)*s++ & 0x3Fu);
+            for (i = 0; i < KOS_EXTRA; i++)
+                if (kos_extra[i] == c)
+                    g = 95u + i;
+        } else if (c >= 32u && c < 127u)
+            g = c - 32u;
+        row[x].glyph = (uint8_t)g;
+        row[x++].fg = (uint8_t)fg;
+    }
+}
+void kos_screen(kos_cell_t c[KOS_ROWS][KOS_W], int *zoomed)
+{
+    int z = k.set.zoom, cols = z ? KOS_W / 2 : KOS_W, rows = z ? KOS_H / 2 : KOS_H, x, y, x0, y0, x1, y1;
+    const char *d = 0;
+    char t[64];
+    const kos_port_t *p = &k.o.port[k.y * KOS_W + k.x];
+    kos_port_t pc = *p;
+    char at = orca_at(&k.o, k.x, k.y);
+    uint32_t frame = k.o.frame;
+    *zoomed = z;
+    if (z) {                                 /* the view follows the cursor, two cells from the edge */
+        if (k.x < k.vx + 2)
+            k.vx = k.x - 2;
+        if (k.x > k.vx + cols - 3)
+            k.vx = k.x - cols + 3;
+        if (k.y < k.vy + 1)
+            k.vy = k.y - 1;
+        if (k.y > k.vy + rows - 2)
+            k.vy = k.y - rows + 2;
+        k.vx = lim(k.vx, 0, KOS_W - cols);
+        k.vy = lim(k.vy, 0, KOS_H - rows);
+    } else
+        k.vx = k.vy = 0;
+    for (y = 0; y < KOS_ROWS; y++)
+        for (x = 0; x < KOS_W; x++) {
+            c[y][x].glyph = 0;
+            c[y][x].fg = PC_TXT;
+            c[y][x].bg = y == 0 || y > KOS_H ? PC_BAR : PC_BG;
+            c[y][x].rsv = 0;
+        }
+    /* the header: the grid's name, what is not saved, the tempo */
+    if (k.set.preset < KOS_NEX)
+        put_text(c[0], 0, kos_examples[k.set.preset].name, PC_TXT);
+    else {
+        t[0] = 0;
+        cat(t, sizeof t, k.slots.s[k.set.preset - KOS_NEX].used == 1u ? "Moje " : "Prázdná ");
+        cat_num(t, sizeof t, k.set.preset - KOS_NEX + 1u);
+        put_text(c[0], 0, t, PC_TXT);
+    }
+    if (k.dirty)
+        put_text(c[0], 18, "neulož.", PC_REM);
+    t[0] = 0;
+    cat_num(t, sizeof t, k.bpm);
+    cat(t, sizeof t, k.play ? ">" : " ");
+    put_text(c[0], KOS_W - (int)slen(t), t, k.play ? PC_OP : PC_TXT);
+    /* the grid */
+    box(&x0, &y0, &x1, &y1);
+    for (y = 0; y < rows; y++) {
+        int rem = 0, i;
+        for (i = 0; i < k.vx; i++)           /* a comment begun left of the view */
+            if (orca_at(&k.o, i, y + k.vy) == '#' && (rem || !k.o.port[(y + k.vy) * KOS_W + i].op))
+                rem = !rem;
+        for (x = 0; x < cols; x++) {
+            int gx = x + k.vx, gy = y + k.vy, r = rem;
+            char g = orca_at(&k.o, gx, gy);
+            kos_port_t q = k.o.port[gy * KOS_W + gx];
+            kos_cell_t *e = &c[1 + y][x];
+            if (g == '#' && (rem || !q.op)) {
+                r = 1;
+                rem = !rem;
+            }
+            if (g == '.') {
+                e->glyph = q.op ? GL_PORT : GL_DOT;
+                e->fg = q.op ? PC_REM : PC_DOT;
+            } else {
+                e->glyph = (uint8_t)(g - 32);
+                e->fg = r ? PC_REM : g == '*' ? PC_OUT : q.op ? (q.out ? PC_OUT : PC_IN) : help(g) ? PC_OP : PC_TXT;
+            }
+            if (k.ax >= 0 && gx >= x0 && gx <= x1 && gy >= y0 && gy <= y1)
+                e->bg = PC_SEL;
+            if (gx == k.x && gy == k.y) {
+                e->bg = PC_CUR;
+                e->fg = PC_BG;
+            }
+        }
+    }
+    /* the foot: where the cursor is, the layer, what is under it */
+    t[0] = 0;
+    cat_num(t, sizeof t, (uint32_t)k.x);
+    cat(t, sizeof t, ",");
+    cat_num(t, sizeof t, (uint32_t)k.y);
+    put_text(c[21], 0, t, PC_REM);
+    put_text(c[21], 7, k.layer == LAY_UP ? "ABC" : k.layer == LAY_LOW ? "abc" : "123", PC_TXT);
+    if (k.set.follow)
+        put_text(c[21], 11, "->", PC_TXT);
+    if (k.sel)
+        put_text(c[21], 14, "VÝBĚR", PC_OP);
+    t[0] = 0;
+    cat(t, sizeof t, "f");
+    cat_num(t, sizeof t, frame);
+    put_text(c[21], KOS_W - (int)slen(t), t, PC_REM);
+    t[0] = 0;
+    if (k.now < k.msg_until)
+        cat(t, sizeof t, k.msg);
+    else if (pc.op || (d = help(at)) != 0) {
+        t[0] = pc.op ? (char)pc.op : at;
+        t[1] = 0;
+        cat(t, sizeof t, pc.op ? ": " : " ");
+        cat(t, sizeof t, pc.op ? PORT_NAME[pc.name] : d);
+    } else if (!k.play)
+        cat(t, sizeof t, "PLAY pustí zvuk");
+    put_text(c[22], 0, t, PC_TXT);
+}

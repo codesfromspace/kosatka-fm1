@@ -1,0 +1,42 @@
+# Tests Kosatka, builds the FM-1 package and tries that very package in an emulator of the FM-1, on both of the flash
+# chips the FM-1 is sold with. The package appears under the run's Artifacts only when all of it passed.
+name: Firmware
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: {submodules: recursive}
+      - name: The instrument's own tests
+        run: sh tests/run_tests.sh
+      - name: The compiler and SDK files, at fm1-base's pinned checksums
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libfribidi0
+          command -v uv >/dev/null && base/tools/setup_toolchain.sh --only jieli,ac79-sdk,python \
+            || base/tools/setup_toolchain.sh --only uv,jieli,ac79-sdk,python
+      - name: In the simulator
+        run: |
+          base/.venv/bin/python base/tools/build.py app --host
+          app/build/host/kosatka_host tests/fm1.txt app/build/host
+      - name: The FM-1 package
+        run: base/.venv/bin/python base/tools/build.py app && ls -l app/build/*.fwsc
+      - name: The package in the FM-1 emulator, both flash chips
+        run: |
+          git clone -q https://github.com/kidbee85-beep/fm1-chiptest /tmp/chiptest
+          git -C /tmp/chiptest checkout -q f6c3056e7ab2d29ba12e989912f4fe581419d1a3
+          python3 /tmp/chiptest/fm1-chiptest --firmware app/build/kosatka.fwsc --json app/build/chiptest.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kosatka-fm1
+          path: |
+            app/build/kosatka.fwsc
+            app/build/chiptest.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screens-and-sound
+          path: app/build/host/*.png

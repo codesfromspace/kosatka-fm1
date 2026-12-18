@@ -1,0 +1,44 @@
+# Kosatka in fm1-base's simulator: base/tools/build.py app --host, then
+#   app/build/host/kosatka_host tests/fm1.txt app/build/host
+wait 900
+expect preset 1
+shot start.png
+tap PLAY
+wait 100
+expect playing 1
+wav priliv.wav
+wait 8000
+wavstop
+expect peak_db_min -30
+expect midi_out >10
+shot hraje.png
+tap PLAY
+wait 200
+expect playing 0
+# the first empty place: D4 typed on the keys
+turn PRESET 5
+wait 50
+expect preset 6
+tapkey 8
+wait 60
+tapkey 25
+wait 60
+tapkey 10
+wait 60
+tapkey 25
+wait 60
+expect cell91 68
+expect cell92 52
+expect dirty 1
+tap SAVE
+wait 300
+expect dirty 0
+expect store_writes 2
+reboot
+wait 900
+expect preset 6
+expect cell91 68
+expect cell92 52
+tap HOME
+wait 200
+shot zoom.png

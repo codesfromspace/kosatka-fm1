@@ -1,0 +1,12 @@
+name = "KOSATKA"
+id_prefix = "FM-1_7395"
+usb_manufacturer = "Kosatka"
+usb_product = "Kosatka FM-1"
+o2 = ["core/orca.c", "core/kosatka.c"]
+o2_cflags = ["-DKOS_FM1"]
+words = "words.tsv"
+ble = false
+tagline = "an ORCA grid on the FM-1's keys"
+repo = "https://github.com/codesfromspace/kosatka-fm1"
+licence = "MPL-2.0"
+credits = "Built on fm1-base and felucca-bsp. The language is ORCA by Hundred Rabbits."
