@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""The built package in the FM-1 emulator (fm1-live): does every example sound, does the chip keep up (and how far from
+its limit), do the keys type what the screen then shows, is a saved grid there after a power cycle.
+  device_check.py PACKAGE.fwsc FM1_LIVE"""
+import array, json, math, os, re, subprocess, sys, tempfile
+pkg, live = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
+fails = 0
+def check(ok, what):
+    global fails
+    fails += not ok
+    print(("  ok    " if ok else "  FAIL  ") + what, flush=True)
+
+def bench(keys, ms, chip="p25q80", mhz=360, flash=None):
+    with tempfile.TemporaryDirectory() as d:
+        env = dict(os.environ, FM1_BENCH_KEYS=keys, FM1_BENCH_JSON=d + "/j", FM1_BENCH_WAV=d + "/w")
+        r = subprocess.run([live, "--fwsc", pkg, "--flash-chip", chip, "--mhz", str(mhz), *(["--flash", flash] if flash else []),
+                            "--bench", str(ms)], env=env, cwd=d, capture_output=True, text=True, timeout=900)
+        if r.returncode or not os.path.exists(d + "/j"):
+            print((r.stdout + r.stderr)[-1500:])
+            return None
+        a = array.array("h", open(d + "/w", "rb").read())
+        return json.load(open(d + "/j")) | {"pcm": a}
+
+def level(a, t0):                        # peak and rms from t0 s on, of 1.0
+    b = a[int(t0 * 88200):]
+    return max(map(abs, b), default=0) / 32768, math.sqrt(sum(x * x for x in b) / max(1, len(b))) / 32768
+
+font = [[int(x, 16) for x in re.findall(r"0x([0-9a-f]{2})\b", l)] for l in open("app/core/kos_font.h") if l.startswith("    {0x")]
+extra = [chr(int(x, 16)) for x in re.findall(r"0x([0-9A-F]+)", re.search(r"kos_extra\[.*?= \{(.*?)\}", open("app/core/kos_font.h").read(), re.S)[1])]
+names = {bytes(r): c for r, c in reversed(list(zip(font, [chr(32 + i) for i in range(95)] + extra)))}
+names[bytes([0] * 5 + [0x10] + [0] * 4)] = "."
+names[bytes([0] * 4 + [0x30, 0x30] + [0] * 4)] = ","
+def screen(keys, ms, chip="p25q80", flash=None):     # the LCD read back through the font, as 23 rows of text
+    with tempfile.TemporaryDirectory() as d:
+        os.mkdir(d + "/work")
+        r = subprocess.run([live, "--fwsc", pkg, "--flash-chip", chip, "--mhz", "360", *(["--flash", flash] if flash else []),
+                            "--lcd-only", "--shot", str(ms)], env=dict(os.environ, FM1_BENCH_KEYS=keys), cwd=d,
+                           capture_output=True, text=True, timeout=900)
+        if not os.path.exists(d + "/work/lcd.ppm"):
+            print((r.stdout + r.stderr)[-1500:])
+            return [""] * 23
+        raw = open(d + "/work/lcd.ppm", "rb").read()
+    m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", raw)
+    w, px = int(m[1]), raw[m.end():]
+    at = lambda x, y: px[3 * (y * w + x):3 * (y * w + x) + 3]
+    out = []
+    for row in range(23):
+        y0 = 2 if row == 0 else 16 + (row - 1) * 10 if row <= 20 else 217 + (row - 21) * 12
+        s = ""
+        for col in range(30):
+            bg = at(col * 8 + 7, y0)
+            s += names.get(bytes(sum((at(col * 8 + x, y0 + y) != bg) << (7 - x) for x in range(8)) for y in range(10)), "\u25a1")
+        out.append(s)
+    return out
+
+EX = ["První tón", "Příliv", "Náhodná zahrada", "Euklid", "Poslíčci", "Temný dron"]
+print("== every example plays, at the FM-1's 360 MHz")
+for i, n in enumerate(EX):
+    r = bench(f"300:pot:1023,900:e6:{i - 1:+d},1500:PLAY,1600:PLAY^", 11000)
+    if not r:
+        check(False, n)
+        continue
+    p, q = level(r["pcm"], 2)
+    check(r["starvedHalves"] == 0 and q > 0.004 and p < 1, f"{n}: peak {p:.2f}, rms {q:.3f}, {r['starvedHalves']} audio blocks late")
+print("== the busiest one at 240 BPM with the dark timbre up, on a slower and slower chip")
+limit = None
+for mhz in (360, 240, 160, 120, 96, 72):
+    r = bench("300:pot:1023,900:e6:+4,1200:e0:+90,1300:e1:+8,1500:PLAY,1600:PLAY^", 8000, mhz=mhz)
+    late = r["starvedHalves"] if r else -1
+    print(f"        {mhz} MHz: {late} audio blocks late")
+    if late == 0:
+        limit = mhz
+    else:
+        break
+check(limit is not None and limit <= 240, f"it keeps up down to {limit} MHz; the FM-1 runs at 360")
+for chip in ("p25q80", "uc25hq80"):
+    print(f"== typed on the keys, saved, switched off and on: {chip}")
+    with tempfile.TemporaryDirectory() as d:
+        f, t, keys = d + "/flash.bin", 900, []
+        keys += [f"{t}:e6:+5"]
+        for k in ("n8", "n25", "n10", "n25"):            # D, the digits, 4, the letters
+            t += 200
+            keys += [f"{t}:{k}", f"{t + 80}:{k}^"]
+        s = screen(",".join(keys), t + 900, chip)
+        print("\n".join("        |" + l + "|" for l in (s[0], *s[4:6], *s[21:])))
+        check(s[0].startswith("Prázdná 1") and s[4][1:3] == "D4", "D4 is on the screen")
+        r = bench(",".join(keys + [f"{t + 300}:SAVE", f"{t + 400}:SAVE^"]), t + 2000, chip, flash=f)
+        s = screen("100:pot:1023", 2500, chip, f)
+        check(bool(r) and s[0].startswith("Moje 1") and s[4][1:3] == "D4", f"after the power cycle: {s[0].strip()!r}, {s[4][:6]!r}")
+s = screen("300:pot:1023,1500:PLAY,1600:PLAY^", 6000)
+print("== the screen while Příliv plays\n" + "\n".join("        |" + l + "|" for l in s))
+check(sum(l.count("\u25a1") for l in s) == 0, "every cell of the screen is a whole character")
+print(f"{fails} FAILED" if fails else "ALL PASS")
+sys.exit(fails != 0)

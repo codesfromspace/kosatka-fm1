@@ -29,6 +29,8 @@ jobs:
           git clone -q https://github.com/kidbee85-beep/fm1-chiptest /tmp/chiptest
           git -C /tmp/chiptest checkout -q f6c3056e7ab2d29ba12e989912f4fe581419d1a3
           python3 /tmp/chiptest/fm1-chiptest --firmware app/build/kosatka.fwsc --json app/build/chiptest.json
+      - name: The package played, typed on and saved in the emulator
+        run: python3 tests/device_check.py app/build/kosatka.fwsc "$(find ~/.cache/fm1-chiptest -name fm1-live -type f | head -1)"
       - uses: actions/upload-artifact@v4
         with:
           name: kosatka-fm1
