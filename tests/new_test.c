@@ -47,15 +47,17 @@ int main(void)
     grid(0, ".Dw\n.*$bpm:140.\n....\n.Dw\n.*$T9\n....\n.Dw\n.*$ra", 60); start(0); kos_button(K_PLAY); run(0.2);
     CHECK(kos_settings()->tone == 9 && kos_settings()->rev == 10);
     { kos_cell_t c[KOS_ROWS][KOS_W]; int z; kos_screen(c, &z); CHECK(c[0][26].glyph == '1' - 32 && c[0][27].glyph == '4' - 32 && c[0][28].glyph == '0' - 32); }
-    grid(0, ".D4\n.*$F100", 240); start(0); kos_button(K_PLAY); run(0.05); CHECK(kos_grid()->frame == 100);
-    grid(0, ".D4\n.*$stop", 120); start(0); kos_button(K_PLAY); run(0.2); CHECK(!kos_playing());
+    grid(0, ".D4\n.*$F100", 240); start(0); kos_button(K_PLAY); run(0.04); CHECK(kos_grid()->frame < 5); run(0.28); CHECK(kos_grid()->frame >= 100 && kos_grid()->frame <= 104);
+    grid(0, ".D4\n.*$stop", 120); start(0); kos_button(K_PLAY); run(0.3); CHECK(kos_playing()); run(0.4); CHECK(!kos_playing());
     grid(0, ".D4\n.*$Q1", 120); start(0); kos_tick_ui(0); kos_button(K_PLAY); run(0.1); kos_tick_ui(5000); CHECK(cell_is("$: tomu"));
     /* $m: to another grid and back, never over unsaved work, not to an empty place */
     grid(0, "........\n.D4\n.*:03C\n..\n.D8\n......\n4D4\n..$M2", 240); grid(1, "........\n.D4\n.*:04G\n..\n4D4\n..$M1", 200);
     start(0); kos_button(K_PLAY);
-    { int s = 0, was = -1; for (i = 0; i < 400; i++) { run(0.02); if (kos_settings()->preset != was) { was = kos_settings()->preset; s++; } } printf("$m: %d changes of grid in 8 s\n", s); CHECK(s > 6); }
-    start(0); kos_tick_ui(0); kos_button(K_FX); kos_button(K_PLAY); run(0.5); kos_tick_ui(9000); CHECK(kos_settings()->preset == kos_own(0) && cell_is("$m: nej"));
-    grid(0, ".D4\n.*$M5", 120); start(0); kos_tick_ui(0); kos_button(K_PLAY); run(0.1); kos_tick_ui(5000); CHECK(kos_settings()->preset == kos_own(0) && cell_is("$m: tam"));
+    { int s = 0, was = -1;  for (i = 0; i < 400; i++) { run(0.02); if (kos_settings()->preset != was) { was = kos_settings()->preset; s++; } } printf("$m: %d changes of grid in 8 s\n", s); CHECK(s >= 6 && s <= 9); }
+    grid(2, ".Dg....\n.*$M4..\n.D4....\n.*:03C.", 240); grid(3, ".D4....\n.*:03D.", 240);   /* the beat goes on across the change */
+    start(2); kos_button(K_PLAY); run(1.9); CHECK(ngot == 8 && got[3] == 60 && got[4] == 62);
+    start(0); kos_tick_ui(0); kos_button(K_FX); kos_button(K_PLAY); run(1.2); kos_tick_ui(9000); CHECK(kos_settings()->preset == kos_own(0) && cell_is("$m: nej"));
+    grid(0, ".D4\n.*$M5", 120); start(0); kos_tick_ui(0); kos_button(K_PLAY); run(0.7); kos_tick_ui(5000); CHECK(kos_settings()->preset == kos_own(0) && cell_is("$m: tam"));
     /* 0.1's settings: its first own grid was preset 6 */
     { kos_settings_t old = {KOS_SET_MAGIC_01, 6, 7, 3, 1, 0, {0, 0, 0}}; char was[KOS_CELLS];
       grid(0, "..\n..:03C\n..D4", 133); memcpy(was, slots.s[0].g, KOS_CELLS); kos_init(&old, &slots);

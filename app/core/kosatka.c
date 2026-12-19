@@ -380,6 +380,7 @@ static void reverb(const float *in, float *lr, uint32_t n, float wet)
     }
 }
 
+static float frame_len(void) { return SR * 15.0f / (float)k.bpm; }   /* four frames a beat, in samples */
 static void play_note(const kos_ev_t *e, float frame)   /* in the key; a chord is three of them */
 {
     kos_ev_t n = *e;
@@ -424,6 +425,8 @@ static void command(uint32_t at, uint32_t n)
     for (i = p; i < n && t[i] >= '0' && t[i] <= '9' && nd < 5u; i++, nd++)
         dec = dec * 10u + (uint32_t)(t[i] - '0');
     one = p < n ? digit(t[p]) : -1;
+    if (k.o.frame <= 1u && (w == 's' || w == 'f' || w == 'm'))
+        return;                              /* D and U strike in the very first frame: leave only once the grid has played */
     if (w == 's') {                          /* stop */
         k.play = 0;
         k.hush = 1;
@@ -452,26 +455,35 @@ static void command(uint32_t at, uint32_t n)
 }
 static void slot_load(const kos_slot_t *s);
 
-static void frame_now(float frame)
+static void commands(void)                   /* before the notes of their own step, so a key or a tempo counts for them */
 {
     uint32_t i;
-    if (k.jump) {                            /* $m: the new grid from its first frame */
+    for (i = 0; i < k.o.nev; i++)
+        if (k.o.ev[i].kind == EV_CMD)
+            command((uint32_t)k.o.ev[i].ch << 8 | k.o.ev[i].a, k.o.ev[i].b);
+}
+static void frame_now(void)
+{
+    uint32_t i;
+    float frame;
+    orca_step(&k.o);
+    commands();
+    if (k.jump) {                            /* $m: this step is already the new grid's first, so the beat goes on */
         k.set.preset = (uint8_t)(KOS_NEX + k.jump - 1u);
         slot_load(&k.slots.s[k.jump - 1u]);
-        k.jump = 0;
         k.undo_n = 0;
-        frame = SR * 15.0f / (float)k.bpm;
+        orca_step(&k.o);
+        commands();
+        k.jump = 0;
     }
-    orca_step(&k.o);
+    frame = frame_len();
     for (i = 0; i < k.o.nev; i++) {
         const kos_ev_t *e = &k.o.ev[i];
         if (e->kind <= EV_MONO || e->kind == EV_CHORD)
             play_note(e, frame);
-        else if (e->kind == EV_CMD)
-            command((uint32_t)e->ch << 8 | e->a, e->b);
         else if (e->kind == EV_CC)
             midi_out((uint8_t)(0xB0u | e->ch), (uint8_t)(64u + e->a > 127u ? 127u : 64u + e->a), e->b);
-        else
+        else if (e->kind == EV_BEND)
             midi_out((uint8_t)(0xE0u | e->ch), e->a, e->b);
     }
 }
@@ -513,17 +525,16 @@ void kos_render(float *lr, uint32_t n)
         let_go();
     }
     while (n) {
-        float frame = SR * 15.0f / (float)k.bpm;   /* four frames a beat */
         m = n < CHUNK ? n : CHUNK;
         if (k.step && !k.play && !k.busy) {
             k.step = 0;
-            frame_now(frame);
+            frame_now();
         }
         if (k.play) {
             if (until < 1.0f) {
                 if (!k.busy) {               /* the main loop is replacing the grid: at the next block */
-                    frame_now(frame);
-                    until += frame;
+                    frame_now();
+                    until += frame_len();
                 }
             }
             if (until >= 1.0f && until < (float)m)
