@@ -1,2 +1,4 @@
 # SPDX-License-Identifier: MPL-2.0
+# The words for a screen reader (fm1-reader). Kosatka does not speak its screen yet; the address is where they would go.
+# url: https://codesfromspace.github.io/kosatka-fm1/words/
 KOSATKA	kosatka
