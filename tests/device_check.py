@@ -78,7 +78,7 @@ for i, n in enumerate(EX):
     check(l == 0 and q > 0.004 and p < 1 and sec > 10, f"{n}: peak {p:.2f}, rms {q:.3f}, {l} audio blocks late, {sec:.1f} s of sound")
 print("== the busiest one at 240 BPM with the dark timbre up, on a slower and slower chip")
 limit = None
-for mhz in (360, 240, 160, 120, 96, 72):
+for mhz in (360, 240, 120, 72, 48, 36, 24, 16, 12):
     r = bench("300:pot:1023,900:e6:+4,1200:e0:+90,1300:e1:+8,1500:PLAY,1600:PLAY^", 8000, mhz=mhz)
     l = late(r["pcm"]) if r else -1
     print(f"        {mhz} MHz: {l} audio blocks late, {len(r['pcm']) / 88200 if r else 0:.1f} s of sound")
@@ -86,7 +86,7 @@ for mhz in (360, 240, 160, 120, 96, 72):
         limit = mhz
     else:
         break
-check(limit is not None and limit <= 240, f"it keeps up down to {limit} MHz; the FM-1 runs at 360")
+check(limit is not None and 12 < limit <= 240, f"it keeps up down to {limit} MHz; the FM-1 runs at 360 (and a chip too slow is noticed)")
 for chip in ("p25q80", "uc25hq80"):
     print(f"== typed on the keys, saved, switched off and on: {chip}")
     with tempfile.TemporaryDirectory() as d:
