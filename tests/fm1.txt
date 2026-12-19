@@ -16,9 +16,9 @@ tap PLAY
 wait 200
 expect playing 0
 # the first empty place: D4 typed on the keys
-turn PRESET 5
+turn PRESET 7
 wait 50
-expect preset 6
+expect preset 8
 tapkey 8
 wait 60
 tapkey 25
@@ -36,7 +36,7 @@ expect dirty 0
 expect store_writes 2
 reboot
 wait 900
-expect preset 6
+expect preset 8
 expect cell91 68
 expect cell92 52
 tap HOME

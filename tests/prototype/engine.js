@@ -10,7 +10,7 @@ function makeOrca(W,H){
   const key=(v,up)=>{const c=KEYS[((v%36)+36)%36];return up?c.toUpperCase():c};
   const near=(x,y)=>at(x+1,y)==='*'||at(x-1,y)==='*'||at(x,y+1)==='*'||at(x,y-1)==='*';
   o.at=at;o.put=put;o.val=val;
-  o.load=t=>{const r=String(t).replace(/\r/g,'').split('\n');o.g=[];for(let y=0;y<H;y++)for(let x=0;x<W;x++){const c=(r[y]||'')[x]||'.';o.g.push(/[0-9a-zA-Z.*#:%!?]/.test(c)?c:'.')}o.lock=new Array(W*H).fill(0);o.ports={};o.vars={}};
+  o.load=t=>{const r=String(t).replace(/\r/g,'').split('\n');o.g=[];for(let y=0;y<H;y++)for(let x=0;x<W;x++){const c=(r[y]||'')[x]||'.';o.g.push(/[0-9a-zA-Z.*#:%!?=$]/.test(c)?c:'.')}o.lock=new Array(W*H).fill(0);o.ports={};o.vars={}};
   o.text=()=>{const r=[];for(let y=0;y<H;y++)r.push(o.g.slice(y*W,y*W+W).join(''));return r.join('\n')};
   // pomocník: jeden běžící operátor
   function cell(x,y,c){
@@ -50,7 +50,8 @@ function makeOrca(W,H){
     z:t=>{const r=t.num(-1,0,'krok','1'),g=t.num(1,0,'cíl'),v=val(at(t.x,t.y+1)),d=v<=g-r?r:v>=g+r?-r:g-v;t.out(key(v+d,t.upper()))},
     '*':t=>put(t.x,t.y,'.'),
     '#':t=>{for(let i=t.x;i<W;i++){lock(i,t.y);if(i>t.x&&at(i,t.y)==='#')break}},
-    ':':t=>note(t,0),'%':t=>note(t,1),
+    ':':t=>note(t,0),'%':t=>note(t,1),'=':t=>note(t,2),
+    '$':t=>{let n=0;while(t.x+n+1<W&&at(t.x+n+1,t.y)!=='.')t.p(++n,0,'příkaz');if(n&&near(t.x,t.y))o.ev.push({cmd:1,at:t.y*W+t.x+1,n})},
     '!':t=>{const ch=t.raw(1,0,'kanál'),k=t.raw(2,0,'knob'),v=t.num(3,0,'hodnota');if(near(t.x,t.y)&&ch!=='.'&&k!=='.')o.ev.push({cc:1,ch:Math.min(15,val(ch)),k:val(k),v:Math.ceil(127*v/35)})},
     '?':t=>{const ch=t.raw(1,0,'kanál'),a=t.num(2,0,'jemně'),b=t.num(3,0,'hrubě');if(near(t.x,t.y)&&ch!=='.')o.ev.push({pb:1,ch:Math.min(15,val(ch)),lsb:Math.ceil(127*a/35),msb:Math.ceil(127*b/35)})}
   };

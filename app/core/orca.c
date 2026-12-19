@@ -16,7 +16,7 @@ static char key(int v, int up)
 static int legal(char c)
 {
     return (c >= '0' && c <= '9') || is_low(c) || is_up(c) || c == '.' || c == '*' || c == '#' || c == ':' || c == '%'
-           || c == '!' || c == '?';
+           || c == '!' || c == '?' || c == '=' || c == '$';
 }
 static int is_op(char c) { return legal(c) && c != '.' && !(c >= '0' && c <= '9'); }
 
@@ -64,7 +64,7 @@ void orca_load(orca_t *o, const char *s)
 
 /* the port names: kosatka.c has their words, in this order */
 enum { N_OUT, N_A, N_B, N_RATE, N_MOD, N_X, N_Y, N_LEN, N_IN, N_HOLD, N_STEP, N_NAME, N_READ, N_POS, N_VAL, N_FIELD,
-       N_FROM, N_TO, N_NOW, N_HITS, N_OF, N_GOAL, N_CH, N_OCT, N_NOTE, N_VEL, N_KNOB, N_FINE, N_COARSE };
+       N_FROM, N_TO, N_NOW, N_HITS, N_OF, N_GOAL, N_CH, N_OCT, N_NOTE, N_VEL, N_KNOB, N_FINE, N_COARSE, N_CMD };
 
 typedef struct { orca_t *o; int x, y; char c; } op_t;
 static void port(op_t *t, int dx, int dy, int name, int out)
@@ -122,7 +122,7 @@ static void event(orca_t *o, int kind, int ch, int a, int b, int len)
     e->len = (uint8_t)len;
 }
 /* a note letter to semitones above C: A..G (lower case a semitone up), H.. go on above G; -1 none */
-static int semitone(char c)
+int orca_semitone(char c)
 {
     static const int8_t S[7] = {9, 11, 0, 2, 4, 5, 7};          /* A B C D E F G */
     int i;
@@ -139,15 +139,15 @@ static int semitone(char c)
     i -= 7;
     return S[i % 7] + 12 * (i / 7 + (i % 7 < 2 ? 0 : 1)) + (is_low(c) ? 1 : 0);
 }
-static void note(op_t *t, int mono)
+static void note(op_t *t, int kind)
 {
     char ch = raw(t, 1, 0, N_CH, 0), oc = raw(t, 2, 0, N_OCT, 0), n = raw(t, 3, 0, N_NOTE, 0);
-    int v = num(t, 4, 0, N_VEL, 'f', 0, 16), l = num(t, 5, 0, N_LEN, '1', 0, 32), s = semitone(n), m;
+    int v = num(t, 4, 0, N_VEL, 'f', 0, 16), l = num(t, 5, 0, N_LEN, '1', 0, 32), s = orca_semitone(n), m;
     if (!near_bang(t->o, t->x, t->y) || ch == '.' || oc == '.' || s < 0)
         return;
     m = val(oc);
     m = (m > 8 ? 8 : m) * 12 + 24 + s;
-    event(t->o, mono ? EV_MONO : EV_NOTE, val(ch), m > 127 ? 127 : m, (v * 127 + 8) / 16, l);
+    event(t->o, kind, val(ch), m > 127 ? 127 : m, (v * 127 + 8) / 16, l);
 }
 static uint32_t rnd(orca_t *o) { o->rng = o->rng * 1664525u + 1013904223u; return o->rng >> 16; }   /* 0..65535 */
 static char var_get(orca_t *o, char c) { return (uint8_t)c < 128u ? o->var[(uint8_t)c] : '.'; }
@@ -290,8 +290,18 @@ static void operate(op_t *t)
                 break;
         }
         break;
-    case ':': note(t, 0); break;
-    case '%': note(t, 1); break;
+    case ':': note(t, EV_NOTE); break;
+    case '%': note(t, EV_MONO); break;
+    case '=': note(t, EV_CHORD); break;
+    case '$':                                /* the text up to the next dot */
+        for (n = 0; t->x + n + 1 < KOS_W && orca_at(o, t->x + n + 1, t->y) != '.'; n++)
+            port(t, n + 1, 0, N_CMD, 0);
+        a = IDX(t->x + 1, t->y);
+        if (n && near_bang(o, t->x, t->y) && o->nev < KOS_MAXEV) {
+            event(o, EV_CMD, 0, a & 255, n, 0);
+            o->ev[o->nev - 1u].ch = (uint8_t)(a >> 8);
+        }
+        break;
     case '!':
         c = raw(t, 1, 0, N_CH, 0);
         d = raw(t, 2, 0, N_KNOB, 0);

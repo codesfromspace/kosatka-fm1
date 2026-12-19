@@ -13,8 +13,9 @@
 #define KOS_SLOTS 6u                    /* the player's own grids */
 
 /* ---------------------------------------------------------------- the language --- */
-enum { EV_NOTE, EV_MONO, EV_CC, EV_BEND };
-typedef struct { uint8_t kind, ch, a, b, len; } kos_ev_t;   /* note, velocity | knob, value | lsb, msb */
+enum { EV_NOTE, EV_MONO, EV_CC, EV_BEND, EV_CHORD, EV_CMD };
+/* note, velocity | knob, value | lsb, msb | EV_CMD: the text's first cell is ch * 256 + a, b characters long */
+typedef struct { uint8_t kind, ch, a, b, len; } kos_ev_t;
 typedef struct { uint8_t op, name, out; } kos_port_t;       /* op 0: no port here */
 typedef struct {
     char g[KOS_CELLS];
@@ -29,6 +30,7 @@ void orca_clear(orca_t *o);
 void orca_load(orca_t *o, const char *text);   /* rows ended by \n; short rows and missing ones are dots */
 void orca_step(orca_t *o);
 char orca_at(const orca_t *o, int x, int y);
+int orca_semitone(char c);              /* a note's letter in semitones above C, -1: none */
 
 /* --------------------------------------------------------------- the instrument --- */
 /* the panel, in the order of the FM-1's own names */
@@ -39,7 +41,10 @@ enum { KE_SELECT, KE_ALGO, KE_PRESET, KE_K1, KE_K2, KE_K3, KE_K4, KE_N };
 #define KOS_SLOT_MAGIC 0x4B4F5331u      /* "KOS1" */
 typedef struct { uint8_t used, bpm, rsv[2]; char g[KOS_CELLS]; } kos_slot_t;
 typedef struct { uint32_t magic; kos_slot_t s[KOS_SLOTS]; } kos_slots_t;
-#define KOS_SET_MAGIC 0x4B4F5332u
+#define KOS_SET_MAGIC 0x4B4F5333u       /* "KOS3"; "KOS2" is 0.1's: six examples, then the player's own */
+#define KOS_SET_MAGIC_01 0x4B4F5332u
+#define KOS_NEX_01 6u
+#define KOS_VERSION "0.2"
 typedef struct { uint32_t magic; uint8_t preset, tone, rev, zoom, follow, rsv[3]; } kos_settings_t;
 
 /* a character cell of the screen: 23 rows of 30 (the header, the grid's 20, the two lines at the foot) */
@@ -71,3 +76,4 @@ extern void (*kos_midi)(uint8_t st, uint8_t d1, uint8_t d2);   /* MIDI out, call
 /* for the tests */
 orca_t *kos_grid(void);
 int kos_playing(void);
+int kos_own(int i);                     /* the preset number of the player's place i, 0 .. */

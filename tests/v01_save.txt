@@ -1,0 +1,17 @@
+# 0.1: D4 typed into its first own place and saved; its flash kept for tests/v02_load.txt
+wait 900
+turn PRESET 5
+wait 50
+expect preset 6
+tapkey 8
+wait 60
+tapkey 25
+wait 60
+tapkey 10
+wait 60
+turn K4 3
+wait 60
+tap SAVE
+wait 300
+expect dirty 0
+flash_dump v01.bin

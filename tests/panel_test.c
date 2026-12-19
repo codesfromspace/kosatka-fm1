@@ -63,12 +63,12 @@ static void type(const char *s)
 }
 int main(int argc, char **argv)
 {
-    double p, q; int i, j; static kos_slots_t keep; static kos_settings_t kset; static const char *N[] = {"prvni", "priliv", "zahrada", "euklid", "poslicci", "dron"};
+    double p, q; int i, j; static kos_slots_t keep; static kos_settings_t kset; static const char *N[] = {"prvni", "priliv", "zahrada", "euklid", "poslicci", "dron", "akordy", "krajina"};
     dir = argc > 1 ? argv[1] : ".";
     kos_midi = midi;
     kos_init(0, 0);
     shot("01-start");
-    for (i = 0; i < 6; i++) {
+    for (i = 0; i < 8; i++) {
         kos_enc(KE_PRESET, i ? 1 : -1);
         kos_button(K_PLAY);
         play(12, N[i], &p, &q);
@@ -82,7 +82,7 @@ int main(int argc, char **argv)
     printf("midi: %d on, %d off\n", ons, offs); CHECK(ons == offs && ons > 100);
     play(6, 0, &p, &q); play(1, 0, &p, &q); printf("tail after stop: %.5f\n", p); CHECK(p < 0.01);
     /* an empty place: type a tone with the keys, as a player would */
-    kos_enc(KE_PRESET, 1); CHECK(kos_settings()->preset == 6);
+    kos_enc(KE_PRESET, 1); CHECK(kos_settings()->preset == kos_own(0));
     type("D#E");                              /* D, then the digit layer: E's key is 4 */
     CHECK(orca_at(kos_grid(), 1, 3) == 'D' && orca_at(kos_grid(), 2, 3) == '4');
     kos_enc(KE_K1, -1); kos_enc(KE_K2, 1);
@@ -102,11 +102,11 @@ int main(int argc, char **argv)
     kos_button(K_SAVE); CHECK(kos_want_save() && !kos_want_save()); kos_saved(1); CHECK(!(kos_lit_buttons() >> K_SAVE & 1));
     keep = *kos_slots(); kset = *kos_settings();
     { char g[600]; memcpy(g, kos_grid()->g, 600); kos_init(&kset, &keep);   /* a power cycle */
-      CHECK(kos_settings()->preset == 6); g[4 * 30 + 1] = kos_grid()->g[4 * 30 + 1]; CHECK(!memcmp(g, kos_grid()->g, 600)); }
+      CHECK(kos_settings()->preset == kos_own(0)); g[4 * 30 + 1] = kos_grid()->g[4 * 30 + 1]; CHECK(!memcmp(g, kos_grid()->g, 600)); }
     kos_button(K_PLAY); play(2, 0, &p, &q); CHECK(p > 0.05); shot("06-po-zapnuti"); kos_button(K_PLAY);
     /* an example saved goes into the first free place; six places, then no more */
-    kos_enc(KE_PRESET, -1); for (i = 0; i < 5; i++) { kos_enc(KE_PRESET, -1 - 0); while (kos_settings()->preset >= 6) kos_enc(KE_PRESET, -1); kos_button(K_SAVE); CHECK(kos_want_save()); CHECK(kos_settings()->preset == 7 + i); kos_saved(1); }
-    while (kos_settings()->preset >= 6) kos_enc(KE_PRESET, -1);
+    kos_enc(KE_PRESET, -1); for (i = 0; i < 5; i++) { kos_enc(KE_PRESET, -1 - 0); while (kos_settings()->preset >= kos_own(0)) kos_enc(KE_PRESET, -1); kos_button(K_SAVE); CHECK(kos_want_save()); CHECK(kos_settings()->preset == kos_own(1) + i); kos_saved(1); }
+    while (kos_settings()->preset >= kos_own(0)) kos_enc(KE_PRESET, -1);
     kos_button(K_SAVE); CHECK(!kos_want_save());
     /* damaged saves, and a player who hits everything while it plays */
     { uint8_t *b = (uint8_t *)&keep; srand(3); for (i = 4; i < (int)sizeof keep; i++) b[i] = (uint8_t)rand(); b = (uint8_t *)&kset; for (i = 4; i < (int)sizeof kset; i++) b[i] = (uint8_t)rand(); kos_init(&kset, &keep); }

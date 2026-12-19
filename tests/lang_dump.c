@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MPL-2.0
- * Reads grids (20 rows each, a line "=" after each), runs 48 frames, prints every frame's grid hash and events. */
+ * Reads grids (20 rows each, a line "~" after each), runs 48 frames, prints every frame's grid hash and events. */
 #include <stdio.h>
 #include <string.h>
 #include "../app/core/kosatka.h"
@@ -8,7 +8,7 @@ int main(void)
     static orca_t o;
     char line[128], buf[2048] = "";
     while (fgets(line, sizeof line, stdin)) {
-        if (line[0] == '=') {
+        if (line[0] == '~') {
             orca_load(&o, buf);
             o.rng = 12345;
             for (int f = 0; f < 48; f++) {

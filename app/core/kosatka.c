@@ -25,6 +25,8 @@ static struct {
     kos_slots_t slots;
     volatile uint8_t play, busy, hush, step;
     volatile uint32_t bpm;
+    volatile uint8_t root, scale, alert, jump; /* the key (scale 0: none); a message for the main loop; $m's place + 1 */
+    uint8_t hello;
     int x, y, ax, ay, vx, vy;                /* the cursor, the selection's other corner (ax < 0: none), the view */
     uint8_t sel, layer, last_layer, dirty, want_save;
     char undo[NUNDO][KOS_CELLS];
@@ -37,6 +39,7 @@ static struct {
 
 orca_t *kos_grid(void) { return &k.o; }
 int kos_playing(void) { return k.play; }
+int kos_own(int i) { return (int)KOS_NEX + i; }
 const kos_settings_t *kos_settings(void) { return &k.set; }
 const kos_slots_t *kos_slots(void) { return &k.slots; }
 
@@ -66,7 +69,7 @@ static void say_num(const char *a, uint32_t v) { say(a); cat(k.msg, sizeof k.msg
 static const char *const PORT_NAME[] = {
     "výstup", "a", "b", "tempo", "modulo", "x", "y", "délka", "vstup", "drží", "krok", "název", "čte", "pozice",
     "hodnota", "pole", "od", "do", "čte teď", "úderů", "z kroků", "cíl", "kanál", "oktáva", "nota", "síla", "knob",
-    "jemně", "hrubě"};
+    "jemně", "hrubě", "příkaz b t r f k m s"};
 static const char *const OP_HELP[26] = {
     "sečte a + b", "rozdíl a, b", "počítá dokola", "hvězdička v rytmu", "běží doprava", "hvězdička, když a = b",
     "zapíše řádek jinam", "zastaví, co je pod ním", "přičítá krok", "přenese znak dolů", "přečte víc proměnných",
@@ -80,27 +83,42 @@ static const char *help(char c)
     if (c >= 'A' && c <= 'Z')
         return OP_HELP[c - 'A'];
     return c == '*' ? "teď! spustí sousedy" : c == '#' ? "poznámka, konec je #" : c == ':' ? "nota: kanál oktáva tón"
-         : c == '%' ? "nota jednohlasně" : c == '!' ? "CC: kanál knob hodnota" : c == '?' ? "ohyb tónu" : 0;
+         : c == '%' ? "nota jednohlasně" : c == '!' ? "CC: kanál knob hodnota" : c == '?' ? "ohyb tónu"
+         : c == '=' ? "akord: kanál oktáva tón" : c == '$' ? "příkaz: b t r f k m s" : 0;
 }
 
 /* ----------------------------------------------------------------- sound --- */
-#define NV 12u
+#define NV 16u
 #define SR KOS_SR
-typedef struct { float ratio, index, attack, decay, gain; uint8_t held; } timbre_t;   /* held: it sounds as long as the note */
-static const timbre_t TIM[8] = {
-    {3.51f, 2.2f, 0.004f, 1.9f, 0.20f, 0}, {1.0f, 1.8f, 0.004f, 1.1f, 0.26f, 0}, {0.5f, 2.4f, 0.008f, 0.9f, 0.42f, 0},
-    {2.005f, 0.7f, 0.5f, 2.4f, 0.15f, 1}, {7.02f, 1.1f, 0.003f, 1.5f, 0.13f, 0}, {1.003f, 0.55f, 0.9f, 3.0f, 0.17f, 1},
-    {0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0}};
+enum { V_FM, V_KICK, V_HAT, V_PAIR, V_WIND, V_STRING };
 typedef struct {
-    uint8_t on, kind, ch, stage;             /* kind 0 FM, 1 kick, 2 hat; stage 0 attack, 1 hold, 2 fall */
+    float ratio, index, attack, decay, gain;
+    uint8_t held, kind;                      /* held: it sounds as long as the note */
+    float second;                            /* V_PAIR: the other carrier's pitch */
+} timbre_t;
+static const timbre_t TIM[16] = {
+    {3.51f, 2.2f, 0.004f, 1.9f, 0.20f, 0, V_FM, 0},       {1.0f, 1.8f, 0.004f, 1.1f, 0.26f, 0, V_FM, 0},
+    {0.5f, 2.4f, 0.008f, 0.9f, 0.42f, 0, V_FM, 0},        {2.005f, 0.7f, 0.5f, 2.4f, 0.15f, 1, V_FM, 0},
+    {7.02f, 1.1f, 0.003f, 1.5f, 0.13f, 0, V_FM, 0},       {1.003f, 0.55f, 0.9f, 3.0f, 0.17f, 1, V_FM, 0},
+    {0, 0, 0, 0, 0, 0, V_KICK, 0},                        {0, 0, 0, 0, 0, 0, V_HAT, 0},
+    {2.003f, 0.9f, 1.2f, 3.5f, 0.16f, 1, V_PAIR, 1.006f}, {0, 0, 0.9f, 2.5f, 0.13f, 1, V_WIND, 0},
+    {0, 0, 0, 0, 0.30f, 0, V_STRING, 0},                  {1.0f, 0.8f, 0.8f, 3.0f, 0.30f, 1, V_PAIR, 0.5015f},
+    {7.02f, 1.1f, 0.003f, 1.5f, 0.13f, 0, V_FM, 0},       {1.003f, 0.55f, 0.9f, 3.0f, 0.17f, 1, V_FM, 0},
+    {0, 0, 0, 0, 0, 0, V_KICK, 0},                        {0, 0, 0, 0, 0, 0, V_HAT, 0}};
+typedef struct {
+    uint8_t on, kind, ch, stage;             /* kind V_*; stage 0 attack, 1 hold, 2 fall */
     uint32_t age;
     float pc, pm, ic, im;                    /* the phases and their steps, in cycles */
     float env, peak, up, fall, idx, idx_to, idx_k;
     int32_t hold;                            /* samples left before the fall */
-    float bend;
+    float p2, r2, lfo, lo, band;             /* V_PAIR: the other carrier and its drift; V_WIND: the filter */
+    uint32_t at;                             /* V_STRING: where its line is written */
 } voice_t;
+#define LINE 1400u                           /* the lowest note, 32.7 Hz, is 1349 samples long */
+static float line[NV][LINE] KOS_POOL;
 static voice_t v[NV] KOS_POOL;
-static struct { uint8_t on, ch, note; int32_t left; } off[32] KOS_POOL;   /* MIDI note-offs owed */
+#define NOFF 48u
+static struct { uint8_t on, ch, note; int32_t left; } off[NOFF] KOS_POOL;   /* MIDI note-offs owed */
 static uint32_t age, noise = 1;
 static float until;                          /* samples to the next frame */
 
@@ -120,20 +138,36 @@ static float note_hz(int n)
 }
 static void midi_out(uint8_t st, uint8_t a, uint8_t b) { if (kos_midi) kos_midi(st, a, b); }
 
+/* the keys of $k, as semitones above the root: none, major, minor, the two pentatonics, dorian, phrygian, lydian,
+ * harmonic minor, whole tones */
+static const uint16_t SCALE[10] = {0xFFF, 0xAB5, 0x5AD, 0x295, 0x4A9, 0x6AD, 0x5AB, 0xAD5, 0x9AD, 0x555};
+static int in_key(int n) { return SCALE[k.scale] >> ((n + 120 - k.root) % 12) & 1; }
+static int snap(int n)                       /* the nearest tone of the key, the lower of two */
+{
+    int d;
+    for (d = 0; d < 4; d++) {
+        if (n - d >= 24 && in_key(n - d))
+            return n - d;
+        if (n + d <= 127 && in_key(n + d))
+            return n + d;
+    }
+    return n;
+}
+
 static void note_start(const kos_ev_t *e, float frame)   /* frame: samples a grid frame lasts */
 {
-    const timbre_t *T = &TIM[e->ch & 7u];
+    const timbre_t *T = &TIM[e->ch & 15u];
     voice_t *w = &v[0];
-    uint32_t i, kind = (e->ch & 7u) == 6u ? 1u : (e->ch & 7u) == 7u ? 2u : 0u;
+    uint32_t i, j, kind = T->kind;
     float len = (float)e->len * frame, vel = (float)e->b / 127.0f;
-    for (i = 0; i < 32u; i++)                /* MIDI: the same note again ends the one before */
+    for (i = 0; i < NOFF; i++)                /* MIDI: the same note again ends the one before */
         if (off[i].on && off[i].ch == e->ch && (off[i].note == e->a || e->kind == EV_MONO)) {
             midi_out((uint8_t)(0x80u | e->ch), off[i].note, 0);
             off[i].on = 0;
         }
     if (!e->b)
         return;
-    for (i = 0; i < 32u; i++)
+    for (i = 0; i < NOFF; i++)
         if (!off[i].on) {
             off[i].on = 1;
             off[i].ch = e->ch;
@@ -160,15 +194,15 @@ static void note_start(const kos_ev_t *e, float frame)   /* frame: samples a gri
     w->ch = e->ch;
     w->stage = 0;
     w->age = ++age;
-    w->pc = w->pm = 0.0f;
-    if (kind == 1u) {
+    w->pc = w->pm = w->p2 = w->lo = w->band = 0.0f;
+    if (kind == V_KICK) {
         w->ic = 150.0f / SR;
         w->env = w->peak = 0.58f * vel;
         w->stage = 2;
         w->fall = 1.0f / (0.06f * SR);
         return;
     }
-    if (kind == 2u) {
+    if (kind == V_HAT) {
         w->env = w->peak = 0.28f * vel;
         w->pm = 0.0f;
         w->stage = 2;
@@ -177,8 +211,48 @@ static void note_start(const kos_ev_t *e, float frame)   /* frame: samples a gri
     }
     w->ic = note_hz(e->a) / SR;
     w->im = w->ic * T->ratio;
+    w->r2 = T->second;
+    w->lfo = (float)(w->age * 37u % 64u) / 64.0f;   /* each note drifts from somewhere else */
     w->peak = T->gain * vel;
     w->env = 0.0f;
+    if (kind == V_STRING) {                  /* a plucked shape and some noise go round a line as long as the note's period */
+        float *l = line[w - v], lp = 0.0f, e2 = 0.0f, sum = 0.0f, g, len1 = 1.0f / w->ic;
+        float soft = 6.28f * w->ic * (2.0f + (float)k.set.tone);   /* as many overtones for a high note as for a low one */
+        uint32_t n = (uint32_t)len1 + 2u;
+        w->im = len1 > 400.0f ? 0.5f : 0.02f + 0.48f * (len1 / 400.0f) * (len1 / 400.0f);   /* how dull each round makes it: less for high notes */
+        w->r2 = len1 - w->im < (float)(LINE - 3u) ? len1 - w->im : (float)(LINE - 3u);   /* what that filter adds */
+        w->lfo = 1.0f - 0.7f * len1 / SR;    /* how much comes back: about 10 s to fall 60 dB */
+        for (j = 0; j < LINE; j++) {
+            noise = noise * 1664525u + 1013904223u;
+            lp += ((float)(int32_t)noise * (1.0f / 2147483648.0f) - lp) * (soft > 1.0f ? 1.0f : soft);
+            g = (float)j * w->ic;            /* plucked at a seventh of its length */
+            l[j] = j < n ? (g < 0.15f ? g / 0.15f : (1.0f - g) / 0.85f) - 0.5f + lp * (0.1f + 0.08f * (float)k.set.tone) : 0.0f;
+            sum += l[j];
+        }
+        for (j = 0; j < n && j < LINE; j++) {
+            l[j] -= sum / (float)n;          /* no standing offset */
+            e2 += l[j] * l[j];
+        }
+        g = 1.0f;
+        e2 = e2 / (float)n + 1e-6f;          /* and as loud: g = 0.45 / sqrt(e2) */
+        for (j = 0; j < 14u; j++)
+            g = 0.5f * (g + 0.2f / (e2 * g));
+        for (j = 0; j < n && j < LINE; j++)
+            l[j] *= g;
+        w->at = n < LINE ? n : 0u;
+        w->env = w->peak;
+        w->stage = 1;
+        w->hold = (int32_t)(len + 2.5f * SR);
+        w->fall = 1.0f / (0.12f * SR);
+        return;
+    }
+    if (kind == V_WIND) {                    /* noise through a narrow filter on the note */
+        float f = w->ic < 0.11f ? w->ic : 0.11f;
+        w->im = 2.0f * sine(0.5f * f);
+        w->r2 = 0.006f + 0.004f * (float)(12 - k.set.tone > 0 ? 12 - k.set.tone : 0);   /* its width */
+        for (j = 0, w->lfo = 1.0f; j < 12u; j++)   /* sqrt(2 width / f), so that every note is as loud */
+            w->lfo = 0.5f * (w->lfo + 2.0f * w->r2 / w->im / w->lfo);
+    }
     w->idx = T->index * (float)k.set.tone * (0.25f / 6.2831853f);   /* in cycles */
     if (w->im > 0.45f)                       /* no modulator past the top */
         w->idx = 0.0f;
@@ -203,6 +277,13 @@ static void note_start(const kos_ev_t *e, float frame)   /* frame: samples a gri
 static void voice_run(voice_t *w, float *d, uint32_t n)
 {
     uint32_t i;
+    float drift = 0.0f;
+    if (w->kind == V_PAIR) {                 /* the second carrier wanders a little, about once in 8 s */
+        w->lfo += (float)n * (0.12f / SR);
+        if (w->lfo >= 1.0f)
+            w->lfo -= 1.0f;
+        drift = w->ic * w->r2 * (1.0f + 0.0018f * sine(w->lfo));
+    }
     for (i = 0; i < n; i++) {
         float s;
         if (w->stage == 0) {
@@ -215,13 +296,37 @@ static void voice_run(voice_t *w, float *d, uint32_t n)
             w->env -= w->env * w->fall;
         if (w->stage < 2 && --w->hold <= 0 && w->stage == 1)
             w->stage = 2;
-        if (w->kind == 0) {
+        if (w->kind == V_FM) {
             w->idx += (w->idx_to - w->idx) * w->idx_k;
             s = sine(w->pc + w->idx * sine(w->pm));
             w->pm += w->im;
             if (w->pm >= 1.0f)
                 w->pm -= 1.0f;
-        } else if (w->kind == 1) {
+        } else if (w->kind == V_PAIR) {
+            float m = w->idx * sine(w->pm);
+            w->idx += (w->idx_to - w->idx) * w->idx_k;
+            s = 0.5f * (sine(w->pc + m) + sine(w->p2 + m));
+            w->pm += w->im;
+            if (w->pm >= 1.0f)
+                w->pm -= 1.0f;
+            w->p2 += drift;
+            if (w->p2 >= 1.0f)
+                w->p2 -= 1.0f;
+        } else if (w->kind == V_WIND) {
+            noise = noise * 1664525u + 1013904223u;
+            w->lo += w->im * w->band;
+            w->band += w->im * ((float)(int32_t)noise * (1.0f / 2147483648.0f) - w->lo - w->r2 * w->band);
+            s = w->band * w->lfo * 1.6f;
+        } else if (w->kind == V_STRING) {
+            float *l = line[w - v];          /* read r2 samples back: whole ones, and an allpass for the rest */
+            uint32_t back = (uint32_t)(w->r2 - 0.1f), q = w->at + LINE - back;
+            float d = w->r2 - (float)back, c = (1.0f - d) / (1.0f + d);
+            s = c * (l[q % LINE] - w->lo) + l[(q - 1u) % LINE];
+            l[w->at] = (s + (w->lo - s) * w->im) * w->lfo;
+            w->lo = s;
+            if (++w->at >= LINE)
+                w->at = 0;
+        } else if (w->kind == V_KICK) {
             w->ic += (43.0f / SR - w->ic) * 0.0011f;
             s = sine(w->pc);
         } else {
@@ -275,14 +380,95 @@ static void reverb(const float *in, float *lr, uint32_t n, float wet)
     }
 }
 
+static void play_note(const kos_ev_t *e, float frame)   /* in the key; a chord is three of them */
+{
+    kos_ev_t n = *e;
+    int kind = TIM[e->ch & 15u].kind, root, i, up[3] = {0, 7, 12};   /* no key: the root, the fifth, the octave */
+    if (kind == V_KICK || kind == V_HAT) {
+        n.kind = e->kind == EV_MONO ? EV_MONO : EV_NOTE;
+        note_start(&n, frame);
+        return;
+    }
+    root = snap(e->a);
+    if (e->kind != EV_CHORD) {
+        n.a = (uint8_t)root;
+        note_start(&n, frame);
+        return;
+    }
+    if (k.scale) {
+        for (up[1] = 3; up[1] < 5 && !in_key(root + up[1]); up[1]++)
+            ;
+        up[2] = in_key(root + 7) ? 7 : in_key(root + 6) ? 6 : 8;
+    }
+    n.kind = EV_NOTE;
+    n.b = (uint8_t)((e->b * 3u + 3u) / 4u);
+    for (i = 0; i < 3; i++)
+        if (root + up[i] <= 127) {
+            n.a = (uint8_t)(root + up[i]);
+            note_start(&n, frame);
+        }
+}
+
+/* what $ says, in the audio interrupt: a letter (or a word and a colon, as in ORCA: bpm:140) and its value */
+enum { AL_NONE, AL_WHAT, AL_EMPTY, AL_UNSAVED };
+static int digit(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'z' ? c - 'a' + 10 : c >= 'A' && c <= 'Z' ? c - 'A' + 10 : -1; }
+static void command(uint32_t at, uint32_t n)
+{
+    const char *t = k.o.g + at;
+    char w = t[0] >= 'A' && t[0] <= 'Z' ? (char)(t[0] + 32) : t[0];
+    uint32_t i, p = 1, dec = 0, nd = 0;
+    int one;
+    for (i = 1; i < n; i++)
+        if (t[i] == ':')
+            p = i + 1u;
+    for (i = p; i < n && t[i] >= '0' && t[i] <= '9' && nd < 5u; i++, nd++)
+        dec = dec * 10u + (uint32_t)(t[i] - '0');
+    one = p < n ? digit(t[p]) : -1;
+    if (w == 's') {                          /* stop */
+        k.play = 0;
+        k.hush = 1;
+    } else if (w == 'b' && nd)
+        k.bpm = dec < 20u ? 20u : dec > 240u ? 240u : dec;
+    else if (w == 'f' && nd)
+        k.o.frame = dec;
+    else if (w == 't' && one >= 0)
+        k.set.tone = (uint8_t)(one > 12 ? 12 : one);
+    else if (w == 'r' && one >= 0)
+        k.set.rev = (uint8_t)(one > 10 ? 10 : one);
+    else if (w == 'm' && one >= 1 && one <= (int)KOS_SLOTS) {
+        if (k.slots.s[one - 1].used != 1u)
+            k.alert = AL_EMPTY;
+        else if (k.dirty)                    /* never over what is not saved */
+            k.alert = AL_UNSAVED;
+        else
+            k.jump = (uint8_t)one;
+    } else if (w == 'k' && p < n && t[p] == '0')
+        k.scale = 0;
+    else if (w == 'k' && p + 1u < n && digit(t[p + 1u]) >= 0 && digit(t[p + 1u]) < 10 && orca_semitone(t[p]) >= 0) {
+        k.root = (uint8_t)(orca_semitone(t[p]) % 12);
+        k.scale = (uint8_t)digit(t[p + 1u]);
+    } else
+        k.alert = AL_WHAT;
+}
+static void slot_load(const kos_slot_t *s);
+
 static void frame_now(float frame)
 {
     uint32_t i;
+    if (k.jump) {                            /* $m: the new grid from its first frame */
+        k.set.preset = (uint8_t)(KOS_NEX + k.jump - 1u);
+        slot_load(&k.slots.s[k.jump - 1u]);
+        k.jump = 0;
+        k.undo_n = 0;
+        frame = SR * 15.0f / (float)k.bpm;
+    }
     orca_step(&k.o);
     for (i = 0; i < k.o.nev; i++) {
         const kos_ev_t *e = &k.o.ev[i];
-        if (e->kind <= EV_MONO)
-            note_start(e, frame);
+        if (e->kind <= EV_MONO || e->kind == EV_CHORD)
+            play_note(e, frame);
+        else if (e->kind == EV_CMD)
+            command((uint32_t)e->ch << 8 | e->a, e->b);
         else if (e->kind == EV_CC)
             midi_out((uint8_t)(0xB0u | e->ch), (uint8_t)(64u + e->a > 127u ? 127u : 64u + e->a), e->b);
         else
@@ -297,7 +483,7 @@ static void let_go(void)                     /* every voice fades, every MIDI no
         if (v[i].fall < 0.0008f)
             v[i].fall = 0.0008f;
     }
-    for (i = 0; i < 32u; i++)
+    for (i = 0; i < NOFF; i++)
         if (off[i].on) {
             midi_out((uint8_t)(0x80u | off[i].ch), off[i].note, 0);
             off[i].on = 0;
@@ -356,7 +542,7 @@ void kos_render(float *lr, uint32_t n)
             s = s > 1.5f ? 1.5f : s < -1.5f ? -1.5f : s;
             lr[i] = s - s * s * s * (4.0f / 27.0f);
         }
-        for (i = 0; i < 32u; i++)
+        for (i = 0; i < NOFF; i++)
             if (off[i].on && (off[i].left -= (int32_t)m) <= 0) {
                 midi_out((uint8_t)(0x80u | off[i].ch), off[i].note, 0);
                 off[i].on = 0;
@@ -454,12 +640,28 @@ static void undo(void)
     ports_clear();
     k.busy = 0;
 }
+static void slot_load(const kos_slot_t *s)   /* whatever the flash holds becomes a legal grid */
+{
+    static char row[KOS_CELLS + KOS_H + 1];
+    uint32_t i, n = 0, rng = k.o.rng;
+    for (i = 0; i < KOS_CELLS; i++) {
+        row[n++] = s->g[i] && s->g[i] != '\n' ? s->g[i] : '.';
+        if (i % KOS_W == KOS_W - 1u)
+            row[n++] = '\n';
+    }
+    row[n] = 0;
+    orca_load(&k.o, row);
+    k.o.rng = rng;
+    k.bpm = s->bpm < 20u ? 120u : s->bpm;
+}
 static void load_preset(uint32_t p)
 {
-    uint32_t i, rng = k.o.rng;
+    uint32_t rng = k.o.rng;
     int empty = 0;
-    k.set.preset = (uint8_t)p;
     k.busy = 1;
+    k.set.preset = (uint8_t)p;
+    k.jump = 0;
+    k.scale = 0;                             /* a grid that wants a key says so */
     if (p < KOS_NEX) {
         orca_load(&k.o, kos_examples[p].text);
         k.bpm = kos_examples[p].bpm;
@@ -468,16 +670,7 @@ static void load_preset(uint32_t p)
         orca_clear(&k.o);
         empty = s->used != 1u;
         if (!empty) {
-            char row[KOS_CELLS + KOS_H + 1];   /* through orca_load: whatever the flash holds becomes a legal grid */
-            uint32_t n = 0;
-            for (i = 0; i < KOS_CELLS; i++) {
-                row[n++] = s->g[i] && s->g[i] != '\n' ? s->g[i] : '.';
-                if (i % KOS_W == KOS_W - 1u)
-                    row[n++] = '\n';
-            }
-            row[n] = 0;
-            orca_load(&k.o, row);
-            k.bpm = s->bpm < 20u ? 120u : s->bpm;
+            slot_load(s);
         }
     }
     k.o.rng = rng;
@@ -527,7 +720,9 @@ void kos_saved(int ok)
 void kos_init(const kos_settings_t *set, const kos_slots_t *slots)
 {
     uint32_t i, j;
-    k.play = k.busy = k.hush = k.step = 0;
+    k.play = k.busy = k.hush = k.step = k.alert = k.jump = 0;
+    k.root = k.scale = 0;
+    k.hello = 1;
     k.now = k.msg_until = 0;
     k.cw = k.ch = 0;
     k.layer = k.last_layer = LAY_UP;
@@ -535,9 +730,13 @@ void kos_init(const kos_settings_t *set, const kos_slots_t *slots)
     k.vx = k.vy = 0;
     k.o.rng = 0x2545F491u;
     until = 0.0f;
-    if (set && set->magic == KOS_SET_MAGIC && set->preset < NPRESET && set->tone <= 12u && set->rev <= 10u)
+    if (set && (set->magic == KOS_SET_MAGIC || set->magic == KOS_SET_MAGIC_01) && set->preset < NPRESET
+        && set->tone <= 12u && set->rev <= 10u) {
         k.set = *set;
-    else {
+        if (set->magic == KOS_SET_MAGIC_01 && set->preset >= KOS_NEX_01)   /* the examples grew in front of it */
+            k.set.preset = (uint8_t)(set->preset < KOS_NEX_01 + KOS_SLOTS ? set->preset + KOS_NEX - KOS_NEX_01 : 1u);
+        k.set.magic = KOS_SET_MAGIC;
+    } else {
         k.set.magic = KOS_SET_MAGIC;
         k.set.preset = 1;
         k.set.tone = 4;
@@ -566,7 +765,7 @@ static const uint8_t WK[16] = {0, 2, 4, 6, 7, 9, 11, 12, 14, 16, 18, 19, 21, 23,
 /* what a key types in this layer; 1..4 the arrows (left, up, down, right), 0 nothing, 5 the layer key */
 static char key_char(int key)
 {
-    static const char NUM[16] = {'.', '*', '#', ':', '%', '!', '?', 0, 0, 0, 0, 0, 1, 2, 3, 4};
+    static const char NUM[16] = {'.', '*', '#', ':', '%', '!', '?', '=', '$', 0, 0, 0, 1, 2, 3, 4};
     int i;
     for (i = 0; i < 11; i++)
         if (BK[i] == key)
@@ -643,7 +842,7 @@ void kos_button(int b)
 static int lim(int a, int lo, int hi) { return a < lo ? lo : a > hi ? hi : a; }
 void kos_enc(int e, int d)
 {
-    static const char S[] = ".0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ*:#";
+    static const char S[] = ".0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ*:#=$";
     int i, n = (int)sizeof S - 1;
     char c;
     if (!d)
@@ -688,7 +887,19 @@ uint32_t kos_lit_keys(void)
 /* ---------------------------------------------------------------- screen --- */
 const uint32_t kos_rgb[PC_N] = {0x061214, 0x24474B, 0xF2EAD8, 0xFF9A5C, 0x79CFC6, 0xFFFFFF, 0x5C8A8A, 0xF4702A, 0x1D5A62,
                                 0x0D4A52};
-void kos_tick_ui(uint32_t ms) { k.now = ms; }
+void kos_tick_ui(uint32_t ms)
+{
+    uint8_t a = k.alert;
+    k.now = ms;
+    if (k.hello) {
+        k.hello = 0;
+        say("Kosatka " KOS_VERSION);
+    }
+    if (a) {
+        k.alert = 0;
+        say(a == AL_EMPTY ? "$m: tam nic není" : a == AL_UNSAVED ? "$m: nejdřív SAVE" : "$: tomu nerozumím");
+    }
+}
 
 void kos_glyph(uint8_t g, uint8_t r[10])
 {
@@ -803,6 +1014,12 @@ void kos_screen(kos_cell_t c[KOS_ROWS][KOS_W], int *zoomed)
         put_text(c[21], 11, "->", PC_TXT);
     if (k.sel)
         put_text(c[21], 14, "VÝBĚR", PC_OP);
+    if (k.scale) {                           /* the key */
+        t[0] = "CcDdEFfGgAaB"[k.root % 12u];
+        t[1] = (char)('0' + k.scale);
+        t[2] = 0;
+        put_text(c[21], 20, t, PC_IN);
+    }
     t[0] = 0;
     cat(t, sizeof t, "f");
     cat_num(t, sizeof t, frame);
