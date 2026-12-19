@@ -3,19 +3,19 @@
 Mřížka jazyka [ORCA](https://github.com/hundredrabbits/Orca) na kapesním syntezátoru M-VAVE FM-1. Písmena jsou na
 klávesách, kurzor na kolečkách.
 
-**Stav: 0.2. Verze 0.1 běží na skutečném FM-1 (od 19. prosince 2026), 0.2 zatím jen v emulátoru.**
+**Stav: 0.3. Verze 0.1 a 0.2 běží na skutečném FM-1 (od 19. prosince 2026), 0.3 zatím jen v emulátoru.**
 
 | Ovladač | Co dělá |
 | --- | --- |
 | černé klávesy | A až J, ve druhé vrstvě 0 až 9; poslední černá přepíná vrstvu |
-| bílé klávesy | K až Z, ve druhé vrstvě `. * # : % ! ? = $` a na čtyřech posledních šipky |
+| bílé klávesy | K až Z, ve druhé vrstvě `. * # : % ! ? = $`, pak T nápověda, U lekce, V barvy a na čtyřech posledních šipky |
 | SELECT, ALGO, PRESET | tempo, barva zvuku, ukázky a vlastní mřížky |
 | KNOB 1 až 4 | kurzor do stran, nahoru a dolů, změna znaku, dozvuk |
 | FX, SEL, ENV, LFO, EDIT, GLO | hvězdička, výběr, smazat, zpět, kopírovat, vložit |
 | HOME, SAVE, ARP, SEQ, PLAY, REC | zoom, uložit, počítadlo od nuly, krok, start/stop, posun kurzoru po znaku |
 | OCT−, OCT+ | malá a velká písmena |
 
-Osm ukázek, šest míst na vlastní mřížky. Neuložená mřížka vypnutím zmizí, svítí u ní SAVE. Noty jdou i ven přes
+21 skladeb s rozborem, 14 lekcí, nápověda ke každému znaku a osm barevných motivů, jeden vlastní. Šest míst na vlastní mřížky. Neuložená mřížka vypnutím zmizí, svítí u ní SAVE. Noty jdou i ven přes
 USB MIDI, kanály 0 až F. MIDI dovnitř, hodiny a Bluetooth zatím nejsou.
 
 ## Co přidává Kosatka k ORCE

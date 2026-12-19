@@ -63,16 +63,17 @@ static void type(const char *s)
 }
 int main(int argc, char **argv)
 {
-    double p, q; int i, j; static kos_slots_t keep; static kos_settings_t kset; static const char *N[] = {"prvni", "priliv", "zahrada", "euklid", "poslicci", "dron", "akordy", "krajina"};
+    double p, q; int i, j; static kos_slots_t keep; static kos_settings_t kset; 
     dir = argc > 1 ? argv[1] : ".";
     kos_midi = midi;
     kos_init(0, 0);
     shot("01-start");
-    for (i = 0; i < 8; i++) {
+    for (i = 0; i < kos_own(0); i++) {
+        char N[24]; sprintf(N, "song%02d", i);
         kos_enc(KE_PRESET, i ? 1 : -1);
         kos_button(K_PLAY);
-        play(12, N[i], &p, &q);
-        printf("%-9s peak %.2f rms %.3f\n", N[i], p, q);
+        play(12, N, &p, &q);
+        printf("%-9s peak %.2f rms %.3f\n", N, p, q);
         CHECK(p > 0.1 && p < 1.0 && kos_playing());
         if (i == 5) shot("02-dron");
         kos_button(K_PLAY);

@@ -18,7 +18,7 @@ void app_init(void)
 {
     static kos_settings_t set;
     static kos_slots_t slots PLAT_POOL;
-    int a = plat_store_load(OBJ_SETTINGS, &set, sizeof set) == (int)sizeof set;
+    int a = plat_store_load(OBJ_SETTINGS, &set, sizeof set) >= (int)KOS_SET_SIZE_OLD;   /* what is not there stays 0 */
     int b = plat_store_load(OBJ_SLOTS, &slots, sizeof slots) == (int)sizeof slots;
     kos_midi = send_midi;
     kos_init(a ? &set : 0, b ? &slots : 0);
@@ -67,6 +67,8 @@ static void input(void)
     if (kos_want_save())
         kos_saved(plat_store_save(OBJ_SLOTS, kos_slots(), sizeof(kos_slots_t)) == 0
                   && plat_store_save(OBJ_SETTINGS, kos_settings(), sizeof(kos_settings_t)) == 0);
+    if (kos_want_theme() && plat_store_save(OBJ_SETTINGS, kos_settings(), sizeof(kos_settings_t)))
+        kos_say("BARVY SE NEULOŽILY", "");
     plat_glow(1);
     plat_leds(btn | kos_lit_buttons(), keys | kos_lit_keys());
 }
@@ -75,6 +77,7 @@ void app_input_only(void) { input(); }
 /* ---------------------------------------------------------------- screen --- */
 static kos_cell_t cells[KOS_ROWS][KOS_W] PLAT_POOL, shown[KOS_ROWS][KOS_W] PLAT_POOL;
 static int shown_zoom = -1;
+static uint32_t shown_look;
 
 static int same(const kos_cell_t *a, const kos_cell_t *b) { return a->glyph == b->glyph && a->fg == b->fg && a->bg == b->bg; }
 static uint16_t colour(uint32_t i)
@@ -108,6 +111,11 @@ static void draw(void)                       /* only what changed since the last
 {
     int zoom, y, x, x0;
     kos_screen(cells, &zoom);
+    if (kos_look() != shown_look) {          /* other colours: all of it, and the strip between the header and the grid */
+        shown_look = kos_look();
+        shown_zoom = -1;
+        lcd_fill(0, 14, 240, 2, colour(PC_BG));
+    }
     for (y = 0; y < KOS_ROWS; y++) {
         int grid = y > 0 && y <= KOS_H, big = grid && zoom, all = shown_zoom < 0 || (grid && zoom != shown_zoom);
         int cols = big ? KOS_W / 2 : KOS_W;
@@ -129,6 +137,7 @@ static void draw(void)                       /* only what changed since the last
 void app_ui_init(void)
 {
     lcd_fill(0, 0, 240, 240, colour(PC_BG));
+    shown_look = kos_look();
     shown_zoom = -1;
 }
 
@@ -148,6 +157,12 @@ int app_expect(const char *what, int *got)   /* the simulator's checks */
         *got = kos_playing();
     else if (!strncmp(what, "cell", 4))      /* cellN: the character in cell N, row by row */
         *got = kos_grid()->g[atoi(what + 4) % KOS_CELLS];
+    else if (!strcmp(what, "view"))
+        *got = kos_view();
+    else if (!strcmp(what, "lesson"))
+        *got = kos_lesson();
+    else if (!strcmp(what, "theme"))
+        *got = kos_settings()->theme;
     else if (!strcmp(what, "dirty"))
         *got = (int)(kos_lit_buttons() >> K_SAVE & 1u);
     else

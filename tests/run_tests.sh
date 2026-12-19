@@ -11,3 +11,5 @@ $CC $F -o build/tests/panel tests/panel_test.c app/core/*.c -lm
 build/tests/panel build/tests
 $CC $F -O2 -std=gnu99 -o build/tests/new tests/new_test.c app/core/*.c -lm
 build/tests/new
+$CC $F -O2 -std=gnu99 -Wno-unused-const-variable -o build/tests/book tests/book_test.c app/core/*.c -lm
+build/tests/book

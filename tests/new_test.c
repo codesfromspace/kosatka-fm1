@@ -8,7 +8,7 @@ static int fails, got[64], ngot;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 static void midi(uint8_t st, uint8_t a, uint8_t b) { (void)b; if ((st & 0xF0) == 0x90 && ngot < 64) got[ngot++] = a; }
 static float pcm[44100 * 8];
-static kos_settings_t set = {KOS_SET_MAGIC, 0, 4, 0, 0, 1, {0, 0, 0}};
+static kos_settings_t set = {.magic = KOS_SET_MAGIC, .tone = 4, .follow = 1};
 static kos_slots_t slots;
 static void grid(int i, const char *s, int bpm)      /* text into the player's place i */
 {
@@ -59,7 +59,7 @@ int main(void)
     start(0); kos_tick_ui(0); kos_button(K_FX); kos_button(K_PLAY); run(1.2); kos_tick_ui(9000); CHECK(kos_settings()->preset == kos_own(0) && cell_is("$m: nej"));
     grid(0, ".D4\n.*$M5", 120); start(0); kos_tick_ui(0); kos_button(K_PLAY); run(0.7); kos_tick_ui(5000); CHECK(kos_settings()->preset == kos_own(0) && cell_is("$m: tam"));
     /* 0.1's settings: its first own grid was preset 6 */
-    { kos_settings_t old = {KOS_SET_MAGIC_01, 6, 7, 3, 1, 0, {0, 0, 0}}; char was[KOS_CELLS];
+    { kos_settings_t old = {.magic = KOS_SET_MAGIC_01, .preset = 6, .tone = 7, .rev = 3, .zoom = 1}; char was[KOS_CELLS];
       grid(0, "..\n..:03C\n..D4", 133); memcpy(was, slots.s[0].g, KOS_CELLS); kos_init(&old, &slots);
       CHECK(kos_settings()->preset == kos_own(0) && kos_settings()->tone == 7 && kos_settings()->rev == 3 && kos_settings()->zoom == 1);
       was[2 * KOS_W + KOS_W + 2] = kos_grid()->g[2 * KOS_W + KOS_W + 2]; CHECK(!memcmp(was, kos_grid()->g, KOS_CELLS) && !memcmp(kos_slots()->s[0].g, slots.s[0].g, KOS_CELLS));

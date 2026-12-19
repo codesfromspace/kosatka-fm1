@@ -16,9 +16,9 @@ tap PLAY
 wait 200
 expect playing 0
 # the first empty place: D4 typed on the keys
-turn PRESET 7
+turn PRESET 20
 wait 50
-expect preset 8
+expect preset 21
 tapkey 8
 wait 60
 tapkey 25
@@ -36,9 +36,50 @@ expect dirty 0
 expect store_writes 2
 reboot
 wait 900
-expect preset 8
+expect preset 21
 expect cell91 68
 expect cell92 52
 tap HOME
 wait 200
 shot zoom.png
+# the manual (T), the lessons (U) and the colours (V) beside the arrows; the player's grid comes back; the colours stay
+tap HOME
+wait 100
+tapkey 25
+wait 60
+tapkey 16
+wait 100
+expect view 1
+shot napoveda.png
+tap HOME
+wait 60
+expect view 0
+tapkey 18
+wait 100
+expect lesson 1
+turn PRESET 9
+wait 100
+expect lesson 10
+shot lekce.png
+tap HOME
+wait 100
+expect lesson 0
+expect cell91 68
+expect cell92 52
+expect dirty 0
+tapkey 19
+wait 60
+expect view 2
+turn K1 1
+wait 60
+shot barvy.png
+tap HOME
+wait 300
+expect view 0
+expect theme 1
+reboot
+wait 900
+expect theme 1
+expect preset 21
+expect cell91 68
+shot papir.png

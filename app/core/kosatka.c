@@ -6,6 +6,7 @@
 #include "kos_font.h"
 #include "kos_sin.h"
 #include "kos_examples.h"
+#include "kos_book.h"
 
 #if defined(KOS_FM1) && !defined(PLAT_HOST)
 #define KOS_POOL __attribute__((section(".pool")))   /* fm1-base's region for big zeroed buffers (plat.h PLAT_POOL) */
@@ -13,6 +14,9 @@
 #define KOS_POOL
 #endif
 
+#define NTHEME (KOS_NREADY + 1u)              /* the last one is the player's own */
+#define PANEL 13                             /* a lesson's or the colours' text covers the grid from this row down */
+enum { VW_GRID, VW_HELP, VW_THEME };
 #define NPRESET (KOS_NEX + KOS_SLOTS)
 #define NUNDO 8u
 enum { LAY_UP, LAY_LOW, LAY_NUM };
@@ -35,10 +39,21 @@ static struct {
     int cw, ch;                              /* the clipboard's size, 0: empty */
     char msg[64];
     uint32_t msg_until, now;
+    uint8_t view, page, lesson, pick, repaint, want_theme;   /* lesson: 0 none, 1 ..; pick: which colour is being mixed */
+    uint32_t look;
+    struct {                                 /* what a lesson put aside: the player's grid and all about it */
+        kos_slot_t g;
+        uint32_t frame;
+        uint8_t dirty, root, scale, tone, rev;
+        int x, y;
+    } aside;
 } k KOS_POOL;
 
 orca_t *kos_grid(void) { return &k.o; }
 int kos_playing(void) { return k.play; }
+int kos_lesson(void) { return k.lesson; }
+int kos_view(void) { return k.view; }
+uint32_t kos_look(void) { return k.look; }
 int kos_own(int i) { return (int)KOS_NEX + i; }
 const kos_settings_t *kos_settings(void) { return &k.set; }
 const kos_slots_t *kos_slots(void) { return &k.slots; }
@@ -411,7 +426,7 @@ static void play_note(const kos_ev_t *e, float frame)   /* in the key; a chord i
 }
 
 /* what $ says, in the audio interrupt: a letter (or a word and a colon, as in ORCA: bpm:140) and its value */
-enum { AL_NONE, AL_WHAT, AL_EMPTY, AL_UNSAVED };
+enum { AL_NONE, AL_WHAT, AL_EMPTY, AL_UNSAVED, AL_LESSON };
 static int digit(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'z' ? c - 'a' + 10 : c >= 'A' && c <= 'Z' ? c - 'A' + 10 : -1; }
 static void command(uint32_t at, uint32_t n)
 {
@@ -439,7 +454,9 @@ static void command(uint32_t at, uint32_t n)
     else if (w == 'r' && one >= 0)
         k.set.rev = (uint8_t)(one > 10 ? 10 : one);
     else if (w == 'm' && one >= 1 && one <= (int)KOS_SLOTS) {
-        if (k.slots.s[one - 1].used != 1u)
+        if (k.lesson)
+            k.alert = AL_LESSON;
+        else if (k.slots.s[one - 1].used != 1u)
             k.alert = AL_EMPTY;
         else if (k.dirty)                    /* never over what is not saved */
             k.alert = AL_UNSAVED;
@@ -592,7 +609,7 @@ static void unselect(void) { k.ax = -1; k.sel = 0; }
 static void move_to(int x, int y)
 {
     k.x = x < 0 ? 0 : x >= KOS_W ? KOS_W - 1 : x;
-    k.y = y < 0 ? 0 : y >= KOS_H ? KOS_H - 1 : y;
+    k.y = y < 0 ? 0 : y >= (k.lesson ? PANEL : KOS_H) ? (k.lesson ? PANEL : KOS_H) - 1 : y;
 }
 static void write(char c, int follow)
 {
@@ -665,6 +682,14 @@ static void slot_load(const kos_slot_t *s)   /* whatever the flash holds becomes
     k.o.rng = rng;
     k.bpm = s->bpm < 20u ? 120u : s->bpm;
 }
+static void settle(void)                     /* once through, so the screen shows what reads what */
+{
+    if (!k.play) {
+        orca_step(&k.o);
+        k.o.frame = 0;
+        k.o.nev = 0;
+    }
+}
 static void load_preset(uint32_t p)
 {
     uint32_t rng = k.o.rng;
@@ -685,20 +710,240 @@ static void load_preset(uint32_t p)
         }
     }
     k.o.rng = rng;
-    if (!k.play) {                           /* once through, so the screen shows what reads what */
-        orca_step(&k.o);
-        k.o.frame = 0;
-        k.o.nev = 0;
-    }
+    settle();
     k.busy = 0;
     k.undo_n = 0;
     k.dirty = 0;
     unselect();
     move_to(1, empty ? 3 : 0);
 }
+
+/* ---------------------------------------------------- lessons, the manual --- */
+static void lesson_open(uint32_t n)          /* 1 .. */
+{
+    const kos_lesson_t *L = &kos_lessons[n - 1u];
+    uint32_t i, rng = k.o.rng;
+    k.busy = 1;
+    if (!k.lesson) {
+        k.aside.g.used = 1;
+        k.aside.g.bpm = (uint8_t)k.bpm;
+        for (i = 0; i < KOS_CELLS; i++)
+            k.aside.g.g[i] = k.o.g[i];
+        k.aside.frame = k.o.frame;
+        k.aside.dirty = k.dirty;
+        k.aside.root = k.root;
+        k.aside.scale = k.scale;
+        k.aside.tone = k.set.tone;
+        k.aside.rev = k.set.rev;
+        k.aside.x = k.x;
+        k.aside.y = k.y;
+    }
+    k.lesson = (uint8_t)n;
+    k.jump = k.scale = 0;
+    k.set.tone = k.aside.tone;               /* a lesson may have turned them */
+    k.set.rev = k.aside.rev;
+    orca_load(&k.o, L->grid);
+    k.o.rng = rng;
+    k.bpm = L->bpm;
+    settle();
+    k.busy = 0;
+    k.undo_n = 0;
+    k.dirty = 0;
+    unselect();
+    move_to(L->x, L->y);
+}
+static void lesson_close(void)               /* the player's grid as it was */
+{
+    if (!k.lesson)
+        return;
+    k.busy = 1;
+    k.lesson = 0;
+    slot_load(&k.aside.g);
+    k.o.frame = k.aside.frame;
+    k.root = k.aside.root;
+    k.scale = k.aside.scale;
+    k.set.tone = k.aside.tone;
+    k.set.rev = k.aside.rev;
+    k.busy = 0;
+    k.undo_n = 0;
+    k.dirty = k.aside.dirty;
+    unselect();
+    move_to(k.aside.x, k.aside.y);
+    say("Zpátky u tvé mřížky");
+}
+
+/* the manual's pages; on a song there is one more in front: what is done in it */
+static uint32_t song_page(void) { return !k.lesson && k.set.preset < KOS_NEX ? 1u : 0u; }
+static uint32_t npages(void) { return (uint32_t)KOS_NPAGE + song_page(); }
+static kos_page_t page_now(void)
+{
+    uint32_t n = song_page();
+    if (n && !k.page) {
+        kos_page_t p = {0, 0, 0};
+        p.title = kos_examples[k.set.preset].name;
+        p.text = kos_examples[k.set.preset].how;
+        return p;
+    }
+    return kos_pages[(k.page - n) % KOS_NPAGE];
+}
+static int page_find(char c)                 /* the page about a sign; 0: there is none */
+{
+    uint32_t i;
+    if (c >= 'a' && c <= 'z')
+        c = (char)(c - 32);
+    for (i = 0; i < KOS_NPAGE; i++)
+        if (c && kos_pages[i].op == c) {
+            k.page = (uint8_t)(i + song_page());
+            return 1;
+        }
+    return 0;
+}
+static void page_turn(int d)
+{
+    int n = (int)npages();
+    k.page = (uint8_t)(((int)k.page + d % n + n) % n);
+}
+static const char *row_end(const char *s) { while (*s && *s != '\n') s++; return s; }
+static void page_copy(void)                  /* its example, to be put into the grid with GLO */
+{
+    const char *s = page_now().text, *e;
+    int w = 0, n = 0, x;
+    for (e = s; *e; e = *e ? e + 1 : e) {
+        const char *b = e;
+        e = row_end(e);
+        if (*b == '>') {
+            n++;
+            if (e - b - 1 > w)
+                w = (int)(e - b) - 1;
+        }
+    }
+    if (!n) {
+        say("Tady příklad není");
+        return;
+    }
+    k.cw = w;
+    k.ch = 0;
+    for (e = s; *e; e = *e ? e + 1 : e) {
+        const char *b = e;
+        e = row_end(e);
+        if (*b != '>')
+            continue;
+        for (x = 0; x < w; x++)
+            k.clip[k.ch * w + x] = b + 1 + x < e ? b[1 + x] : '.';
+        k.ch++;
+    }
+    say("Zkopírováno: HOME a GLO");
+}
+
+/* ---------------------------------------------------------------- colours --- */
+uint32_t kos_rgb[PC_N] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x000000, 0xFFFFFF, 0x9A9A9A};
+static const uint8_t MIXED[KOS_MIX] = {PC_BG, PC_TXT, PC_OP, PC_IN, PC_OUT, PC_CUR};
+static const char *const MIX_NAME[KOS_MIX] = {"pozadí", "text", "operátory", "co čtou", "co píšou", "kurzor"};
+static uint32_t hsv(const uint8_t m[3])      /* hue 0..71, saturation and light 0..20 */
+{
+    uint32_t v = m[2] * 255u / 20u, lo = v * (20u - m[1]) / 20u, f = m[0] % 12u, up = lo + (v - lo) * f / 12u,
+             dn = v - (v - lo) * f / 12u;
+    switch (m[0] / 12u) {
+    case 0: return v << 16 | up << 8 | lo;
+    case 1: return dn << 16 | v << 8 | lo;
+    case 2: return lo << 16 | v << 8 | up;
+    case 3: return lo << 16 | dn << 8 | v;
+    case 4: return up << 16 | lo << 8 | v;
+    default: return v << 16 | lo << 8 | dn;
+    }
+}
+static void to_hsv(uint32_t c, uint8_t m[3])
+{
+    int r = (int)(c >> 16 & 255u), g = (int)(c >> 8 & 255u), b = (int)(c & 255u), hi = r > g ? r : g, lo = r < g ? r : g, d, u;
+    hi = hi > b ? hi : b;
+    lo = lo < b ? lo : b;
+    d = hi - lo;
+    u = !d ? 0 : hi == r ? 12 * (g - b) / d : hi == g ? 24 + 12 * (b - r) / d : 48 + 12 * (r - g) / d;
+    m[0] = (uint8_t)((u + 72) % 72);
+    m[1] = (uint8_t)(hi ? (20 * d + hi / 2) / hi : 0);
+    m[2] = (uint8_t)((hi * 20 + 127) / 255);
+}
+static uint32_t between(uint32_t a, uint32_t b, uint32_t part)   /* part sixteenths of the way from a to b */
+{
+    uint32_t i, r = 0;
+    for (i = 0; i < 24u; i += 8u)
+        r |= (((a >> i & 255u) * (16u - part) + (b >> i & 255u) * part) / 16u) << i;
+    return r;
+}
+static void paint(void)
+{
+    uint32_t i;
+    if (k.set.theme < KOS_NREADY)
+        for (i = 0; i < 10u; i++)
+            kos_rgb[i] = kos_themes[k.set.theme].c[i];
+    else {
+        for (i = 0; i < KOS_MIX; i++)
+            kos_rgb[MIXED[i]] = hsv(k.set.mix[i]);
+        kos_rgb[PC_DOT] = between(kos_rgb[PC_BG], kos_rgb[PC_TXT], 4);
+        kos_rgb[PC_REM] = between(kos_rgb[PC_BG], kos_rgb[PC_TXT], 9);
+        kos_rgb[PC_SEL] = between(kos_rgb[PC_BG], kos_rgb[PC_CUR], 5);
+        kos_rgb[PC_BAR] = between(kos_rgb[PC_BG], kos_rgb[PC_TXT], 2);
+    }
+    k.look++;
+}
+static void mix_from(uint32_t theme)         /* the player's own begins as a copy of a ready one */
+{
+    uint32_t i;
+    for (i = 0; i < KOS_MIX; i++)
+        to_hsv(kos_themes[theme].c[MIXED[i]], k.set.mix[i]);
+}
+static void view(int to)                     /* the grid, the manual or the colours */
+{
+    if (k.view == VW_THEME && to != VW_THEME && k.repaint) {
+        k.repaint = 0;
+        k.want_theme = 1;
+        say("Barvy uložené");
+    }
+    k.view = (uint8_t)to;
+}
+static int comment_at(int x, int y)         /* between two #, or on one */
+{
+    int i, in = 0;
+    for (i = 0; i <= x; i++)
+        if (orca_at(&k.o, i, y) == '#' && (in || !k.o.port[y * KOS_W + i].op)) {
+            if (i == x)
+                return 1;
+            in = !in;
+        }
+    return in;
+}
+static void help_open(void)
+{
+    const kos_port_t *p = &k.o.port[k.y * KOS_W + k.x];
+    k.page = 0;
+    if (song_page() && comment_at(k.x, k.y))
+        ;                                    /* a song's heading: what is done in it */
+    else if (!page_find(p->op ? (char)p->op : orca_at(&k.o, k.x, k.y)) && k.lesson)
+        page_find(':');
+    view(VW_HELP);
+}
+static void go_home(void)                    /* HOME: one thing closed at a time, else the zoom */
+{
+    if (k.view != VW_GRID)
+        view(VW_GRID);
+    else if (k.lesson)
+        lesson_close();
+    else
+        k.set.zoom = !k.set.zoom;
+}
+int kos_want_theme(void) { int w = k.want_theme; k.want_theme = 0; return w; }
+
 static void save(void)
 {
     uint32_t i, p = k.set.preset;
+    if (k.lesson) {                          /* to the clipboard: from there into a place of the player's own */
+        for (i = 0; i < KOS_LROWS * KOS_W; i++)
+            k.clip[i] = k.o.g[i];
+        k.cw = KOS_W;
+        k.ch = KOS_LROWS;
+        say("Zkopírováno: HOME a GLO");
+        return;
+    }
     if (p < KOS_NEX) {                       /* an example: into the first free place of the player's own */
         for (i = 0; i < KOS_SLOTS && k.slots.s[i].used == 1u; i++)
             ;
@@ -737,15 +982,19 @@ void kos_init(const kos_settings_t *set, const kos_slots_t *slots)
     k.now = k.msg_until = 0;
     k.cw = k.ch = 0;
     k.layer = k.last_layer = LAY_UP;
-    k.want_save = 0;
+    k.want_save = k.want_theme = k.repaint = 0;
+    k.view = k.lesson = k.page = k.pick = 0;
     k.vx = k.vy = 0;
     k.o.rng = 0x2545F491u;
     until = 0.0f;
-    if (set && (set->magic == KOS_SET_MAGIC || set->magic == KOS_SET_MAGIC_01) && set->preset < NPRESET
-        && set->tone <= 12u && set->rev <= 10u) {
+    if (set && (set->magic == KOS_SET_MAGIC || set->magic == KOS_SET_MAGIC_02 || set->magic == KOS_SET_MAGIC_01)
+        && set->preset < NPRESET && set->tone <= 12u && set->rev <= 10u) {
+        uint32_t old = set->magic == KOS_SET_MAGIC_01 ? KOS_NEX_01 : set->magic == KOS_SET_MAGIC_02 ? KOS_NEX_02 : KOS_NEX;
         k.set = *set;
-        if (set->magic == KOS_SET_MAGIC_01 && set->preset >= KOS_NEX_01)   /* the examples grew in front of it */
-            k.set.preset = (uint8_t)(set->preset < KOS_NEX_01 + KOS_SLOTS ? set->preset + KOS_NEX - KOS_NEX_01 : 1u);
+        if (set->preset >= old)              /* the songs grew in front of the player's own */
+            k.set.preset = (uint8_t)(set->preset < old + KOS_SLOTS ? set->preset + KOS_NEX - old : 1u);
+        if (set->magic != KOS_SET_MAGIC || set->theme >= NTHEME)
+            k.set.theme = 0;
         k.set.magic = KOS_SET_MAGIC;
     } else {
         k.set.magic = KOS_SET_MAGIC;
@@ -754,7 +1003,14 @@ void kos_init(const kos_settings_t *set, const kos_slots_t *slots)
         k.set.rev = 5;
         k.set.zoom = 0;
         k.set.follow = 1;
+        k.set.theme = 0;
     }
+    for (i = 0, j = k.set.theme == KOS_NREADY; i < KOS_MIX; i++)   /* the player's own colours, if they are ones */
+        if (k.set.mix[i][0] > 71u || k.set.mix[i][1] > 20u || k.set.mix[i][2] > 20u)
+            j = 2;
+    if (j != 1u && (j == 2u || !(k.set.mix[0][2] | k.set.mix[1][2])))
+        mix_from(0);
+    paint();
     k.slots.magic = KOS_SLOT_MAGIC;
     for (i = 0; i < KOS_SLOTS; i++) {
         kos_slot_t *d = &k.slots.s[i];
@@ -773,10 +1029,11 @@ void kos_init(const kos_settings_t *set, const kos_slots_t *slots)
 /* ----------------------------------------------------------------- panel --- */
 static const uint8_t WK[16] = {0, 2, 4, 6, 7, 9, 11, 12, 14, 16, 18, 19, 21, 23, 24, 26},
                      BK[11] = {1, 3, 5, 8, 10, 13, 15, 17, 20, 22, 25};
-/* what a key types in this layer; 1..4 the arrows (left, up, down, right), 0 nothing, 5 the layer key */
+/* what a key types in this layer; 1..4 the arrows (left, up, down, right), 0 nothing, 5 the layer key, 6 the manual,
+ * 7 the lessons, 8 the colours */
 static char key_char(int key)
 {
-    static const char NUM[16] = {'.', '*', '#', ':', '%', '!', '?', '=', '$', 0, 0, 0, 1, 2, 3, 4};
+    static const char NUM[16] = {'.', '*', '#', ':', '%', '!', '?', '=', '$', 6, 7, 8, 1, 2, 3, 4};
     int i;
     for (i = 0; i < 11; i++)
         if (BK[i] == key)
@@ -789,8 +1046,33 @@ static char key_char(int key)
 void kos_key(int key)
 {
     char c = key_char(key);
+    if (k.view != VW_GRID && c && c != 5 && !(c >= 6 && c <= 8)) {   /* nothing is typed into what is not seen */
+        if (k.view == VW_THEME)
+            say("HOME zavře barvy");
+        else if (c == 1 || c == 2 || c == 3 || c == 4)
+            page_turn(c <= 2 ? -1 : 1);
+        else if (!page_find(c))
+            say("O tomhle stránka není");
+        return;
+    }
     switch (c) {
     case 0: break;
+    case 6:
+        if (k.view == VW_HELP)
+            view(VW_GRID);
+        else
+            help_open();
+        break;
+    case 7:
+        if (k.lesson && k.view == VW_GRID)
+            lesson_close();
+        else {
+            view(VW_GRID);
+            if (!k.lesson)
+                lesson_open(1);
+        }
+        break;
+    case 8: view(k.view == VW_THEME ? VW_GRID : VW_THEME); break;
     case 1: move_to(k.x - 1, k.y); break;
     case 2: move_to(k.x, k.y - 1); break;
     case 3: move_to(k.x, k.y + 1); break;
@@ -808,6 +1090,10 @@ void kos_key(int key)
 }
 void kos_button(int b)
 {
+    if (k.view != VW_GRID && (b <= K_LFO || b == K_GLO || b == K_REC)) {   /* what would change the grid unseen */
+        say(k.view == VW_HELP ? "HOME zavře nápovědu" : "HOME zavře barvy");
+        return;
+    }
     switch (b) {
     case K_FX: write('*', k.set.follow); break;
     case K_SEL:
@@ -817,9 +1103,23 @@ void kos_button(int b)
         break;
     case K_ENV: write('.', 0); break;
     case K_LFO: undo(); break;
-    case K_EDIT: copy(); break;
+    case K_EDIT:
+        if (k.view == VW_HELP)
+            page_copy();
+        else if (k.view == VW_THEME) {
+            if (k.set.theme < KOS_NREADY) {
+                mix_from(k.set.theme);
+                k.set.theme = KOS_NREADY;
+                k.repaint = 1;
+                paint();
+                say("Vlastní je teď kopie");
+            } else
+                say("Tohle už je Vlastní");
+        } else
+            copy();
+        break;
     case K_GLO: paste(); break;
-    case K_HOME: k.set.zoom = !k.set.zoom; break;
+    case K_HOME: go_home(); break;
     case K_SAVE: save(); break;
     case K_ARP:
         k.o.frame = 0;
@@ -851,6 +1151,23 @@ void kos_button(int b)
     }
 }
 static int lim(int a, int lo, int hi) { return a < lo ? lo : a > hi ? hi : a; }
+static void enc_theme(int e, int d)
+{
+    int part = e == KE_K3 ? 0 : e == KE_ALGO ? 1 : 2;
+    uint8_t *m = &k.set.mix[k.pick][part];
+    if (e == KE_K1 || e == KE_PRESET) {
+        k.set.theme = (uint8_t)(((int)k.set.theme + d % (int)NTHEME + (int)NTHEME) % (int)NTHEME);
+    } else if (e == KE_K2) {
+        k.pick = (uint8_t)lim(k.pick + d, 0, (int)KOS_MIX - 1);
+        return;
+    } else if (k.set.theme < KOS_NREADY) {
+        say("Míchat jde jen Vlastní");
+        return;
+    } else
+        *m = (uint8_t)(part == 0 ? ((*m + d) % 72 + 72) % 72 : lim(*m + d, 0, 20));
+    k.repaint = 1;
+    paint();
+}
 void kos_enc(int e, int d)
 {
     static const char S[] = ".0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ*:#=$";
@@ -858,6 +1175,18 @@ void kos_enc(int e, int d)
     char c;
     if (!d)
         return;
+    if (k.view == VW_THEME && e != KE_SELECT) {
+        enc_theme(e, d);
+        return;
+    }
+    if (k.view == VW_HELP && (e == KE_K1 || e == KE_K2 || e == KE_K3 || e == KE_PRESET)) {
+        page_turn(d);
+        return;
+    }
+    if (k.lesson && e == KE_PRESET) {
+        lesson_open((uint32_t)lim(k.lesson + (d > 0 ? 1 : -1), 1, (int)KOS_NLESSON));
+        return;
+    }
     switch (e) {
     case KE_SELECT: k.bpm = (uint32_t)lim((int)k.bpm + 2 * d, 20, 240); say_num("Tempo", k.bpm); break;
     case KE_ALGO: k.set.tone = (uint8_t)lim(k.set.tone + d, 0, 12); say_num("Barva", k.set.tone); break;
@@ -881,7 +1210,7 @@ void kos_enc(int e, int d)
 }
 uint32_t kos_lit_buttons(void)
 {
-    return (k.sel ? 1u << K_SEL : 0u) | (k.set.zoom ? 1u << K_HOME : 0u) | (k.dirty ? 1u << K_SAVE : 0u)
+    return (k.sel ? 1u << K_SEL : 0u) | (k.set.zoom ? 1u << K_HOME : 0u) | (k.dirty && !k.lesson ? 1u << K_SAVE : 0u)
            | (k.play ? 1u << K_PLAY : 0u) | (k.set.follow ? 1u << K_REC : 0u)
            | (k.layer == LAY_LOW ? 1u << K_OCTDN : 0u) | (k.layer == LAY_UP ? 1u << K_OCTUP : 0u);
 }
@@ -896,8 +1225,6 @@ uint32_t kos_lit_keys(void)
 }
 
 /* ---------------------------------------------------------------- screen --- */
-const uint32_t kos_rgb[PC_N] = {0x061214, 0x24474B, 0xF2EAD8, 0xFF9A5C, 0x79CFC6, 0xFFFFFF, 0x5C8A8A, 0xF4702A, 0x1D5A62,
-                                0x0D4A52};
 void kos_tick_ui(uint32_t ms)
 {
     uint8_t a = k.alert;
@@ -908,7 +1235,7 @@ void kos_tick_ui(uint32_t ms)
     }
     if (a) {
         k.alert = 0;
-        say(a == AL_EMPTY ? "$m: tam nic není" : a == AL_UNSAVED ? "$m: nejdřív SAVE" : "$: tomu nerozumím");
+        say(a == AL_LESSON ? "$m: v lekci nejde" : a == AL_EMPTY ? "$m: tam nic není" : a == AL_UNSAVED ? "$m: nejdřív SAVE" : "$: tomu nerozumím");
     }
 }
 
@@ -938,9 +1265,79 @@ static void put_text(kos_cell_t *row, int x, const char *s, int fg)
         row[x++].fg = (uint8_t)fg;
     }
 }
+/* rows of text as kos_book.h has them, from row y; each row begins one cell in if there is room */
+static void put_rows(kos_cell_t c[KOS_ROWS][KOS_W], int y, const char *s, int hint)
+{
+    char t[64];
+    while (*s) {
+        const char *e = row_end(s);
+        int fg = *s == '>' ? PC_OP : *s == '^' ? hint : PC_TXT, x = *s == '>';
+        uint32_t n = 0;
+        if (*s == '>' || *s == '^')
+            s++;
+        while (s < e && n + 1u < sizeof t)
+            t[n++] = *s++;
+        t[n] = 0;
+        if (y < KOS_ROWS - 2)
+            put_text(c[y++], x, t, fg);
+        s = *e ? e + 1 : e;
+    }
+}
+static void screen_help(kos_cell_t c[KOS_ROWS][KOS_W])
+{
+    kos_page_t p = page_now();
+    if (p.title)
+        put_text(c[1], 0, p.title, PC_OP);
+    else {
+        char t[2] = {p.op, 0};
+        put_text(c[1], 0, t, PC_OP);
+        put_text(c[1], 2, help(p.op), PC_OP);
+    }
+    put_rows(c, 3, p.text, PC_IN);
+}
+static void screen_theme(kos_cell_t c[KOS_ROWS][KOS_W])   /* in black and white, whatever is being mixed */
+{
+    char t[64];
+    const uint8_t *m = k.set.mix[k.pick];
+    int x, y, own = k.set.theme == KOS_NREADY;
+    for (y = 1 + PANEL; y <= KOS_H; y++)
+        for (x = 0; x < KOS_W; x++) {
+            c[y][x].glyph = 0;
+            c[y][x].bg = PC_BLACK;
+        }
+    t[0] = 0;
+    cat(t, sizeof t, "Barvy ");
+    cat_num(t, sizeof t, k.set.theme + 1u);
+    cat(t, sizeof t, "/");
+    cat_num(t, sizeof t, NTHEME);
+    cat(t, sizeof t, " ");
+    cat(t, sizeof t, own ? "Vlastní" : kos_themes[k.set.theme].name);
+    put_text(c[14], 0, t, PC_WHITE);
+    for (x = 0; x < 10; x++)
+        c[14][20 + x].bg = (uint8_t)x;
+    put_text(c[15], 0, "KNOB 1 vybere", PC_GREY);
+    if (own) {
+        t[0] = 0;
+        cat(t, sizeof t, "KNOB 2 ");
+        cat(t, sizeof t, MIX_NAME[k.pick]);
+        put_text(c[16], 0, t, PC_WHITE);
+        c[16][28].bg = c[16][29].bg = MIXED[k.pick];
+        for (y = 0; y < 3; y++) {
+            static const char *const N[3] = {"KNOB 3 odstín ", "ALGO   sytost ", "KNOB 4 světlo "};
+            t[0] = 0;
+            cat(t, sizeof t, N[y]);
+            cat_num(t, sizeof t, y == 0 ? m[0] * 5u : m[y] * 5u);
+            put_text(c[17 + y], 0, t, PC_WHITE);
+        }
+    } else {
+        put_text(c[17], 0, "EDIT udělá kopii do Vlastní,", PC_GREY);
+        put_text(c[18], 0, "tu si pak domícháš kolečky.", PC_GREY);
+    }
+    put_text(c[20], 0, "HOME zavře a uloží", PC_GREY);
+}
 void kos_screen(kos_cell_t c[KOS_ROWS][KOS_W], int *zoomed)
 {
-    int z = k.set.zoom, cols = z ? KOS_W / 2 : KOS_W, rows = z ? KOS_H / 2 : KOS_H, x, y, x0, y0, x1, y1;
+    int z = k.set.zoom && k.view == VW_GRID && !k.lesson, panel = k.lesson || k.view == VW_THEME, cols = z ? KOS_W / 2 : KOS_W, rows = z ? KOS_H / 2 : panel ? PANEL : KOS_H, x, y, x0, y0, x1, y1;
     const char *d = 0;
     char t[64];
     const kos_port_t *p = &k.o.port[k.y * KOS_W + k.x];
@@ -965,11 +1362,22 @@ void kos_screen(kos_cell_t c[KOS_ROWS][KOS_W], int *zoomed)
         for (x = 0; x < KOS_W; x++) {
             c[y][x].glyph = 0;
             c[y][x].fg = PC_TXT;
-            c[y][x].bg = y == 0 || y > KOS_H ? PC_BAR : PC_BG;
+            c[y][x].bg = y == 0 || y > KOS_H || (k.lesson && k.view != VW_HELP && y > PANEL) ? PC_BAR : PC_BG;
             c[y][x].rsv = 0;
         }
     /* the header: the grid's name, what is not saved, the tempo */
-    if (k.set.preset < KOS_NEX)
+    if (k.view == VW_HELP || k.lesson) {
+        t[0] = 0;
+        cat(t, sizeof t, k.view == VW_HELP ? "Nápověda " : "Lekce ");
+        cat_num(t, sizeof t, k.view == VW_HELP ? (k.page < npages() ? k.page + 1u : 1u) : k.lesson);
+        cat(t, sizeof t, "/");
+        cat_num(t, sizeof t, k.view == VW_HELP ? npages() : (uint32_t)KOS_NLESSON);
+        if (k.view != VW_HELP) {
+            cat(t, sizeof t, " ");
+            cat(t, sizeof t, kos_lessons[k.lesson - 1u].name);
+        }
+        put_text(c[0], 0, t, PC_TXT);
+    } else if (k.set.preset < KOS_NEX)
         put_text(c[0], 0, kos_examples[k.set.preset].name, PC_TXT);
     else {
         t[0] = 0;
@@ -977,12 +1385,19 @@ void kos_screen(kos_cell_t c[KOS_ROWS][KOS_W], int *zoomed)
         cat_num(t, sizeof t, k.set.preset - KOS_NEX + 1u);
         put_text(c[0], 0, t, PC_TXT);
     }
-    if (k.dirty)
+    if (k.dirty && !k.lesson && k.view != VW_HELP)
         put_text(c[0], 18, "neulož.", PC_REM);
     t[0] = 0;
     cat_num(t, sizeof t, k.bpm);
     cat(t, sizeof t, k.play ? ">" : " ");
     put_text(c[0], KOS_W - (int)slen(t), t, k.play ? PC_OP : PC_TXT);
+    if (k.view == VW_HELP) {
+        screen_help(c);
+        rows = 0;
+    } else if (k.view == VW_THEME)
+        screen_theme(c);
+    else if (k.lesson)
+        put_rows(c, 1 + PANEL, kos_lessons[k.lesson - 1u].text, PC_OP);
     /* the grid */
     box(&x0, &y0, &x1, &y1);
     for (y = 0; y < rows; y++) {
@@ -1038,12 +1453,18 @@ void kos_screen(kos_cell_t c[KOS_ROWS][KOS_W], int *zoomed)
     t[0] = 0;
     if (k.now < k.msg_until)
         cat(t, sizeof t, k.msg);
-    else if (pc.op || (d = help(at)) != 0) {
+    else if (k.view == VW_HELP)
+        cat(t, sizeof t, "KNOB 1 listuje, HOME zavře");
+    else if (k.view == VW_GRID && song_page() && comment_at(k.x, k.y))
+        cat(t, sizeof t, k.layer == LAY_NUM ? "T ukáže rozbor skladby" : "123 a T: rozbor skladby");
+    else if (k.view == VW_GRID && (pc.op || (d = help(at)) != 0)) {
         t[0] = pc.op ? (char)pc.op : at;
         t[1] = 0;
         cat(t, sizeof t, pc.op ? ": " : " ");
         cat(t, sizeof t, pc.op ? PORT_NAME[pc.name] : d);
-    } else if (!k.play)
+    } else if (k.layer == LAY_NUM)           /* what the three keys beside the arrows open */
+        cat(t, sizeof t, k.lesson ? "T nápověda U konec V barvy" : "T nápověda U lekce V barvy");
+    else if (!k.play)
         cat(t, sizeof t, "PLAY pustí zvuk");
     put_text(c[22], 0, t, PC_TXT);
 }

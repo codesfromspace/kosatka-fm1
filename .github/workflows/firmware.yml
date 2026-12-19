@@ -22,15 +22,18 @@ jobs:
         run: |
           base/.venv/bin/python base/tools/build.py app --host
           app/build/host/kosatka_host tests/fm1.txt app/build/host
-      - name: What 0.1 saved is still there
+      - name: What 0.1 and 0.2 saved is still there
         run: |
-          git worktree add -q /tmp/v01 f15e429
-          git -C /tmp/v01 submodule update --init --recursive -q
-          (cd /tmp/v01 && "$GITHUB_WORKSPACE/base/.venv/bin/python" base/tools/build.py app --host)
           mkdir -p /tmp/flash
-          /tmp/v01/app/build/host/kosatka_host tests/v01_save.txt /tmp/flash
-          FLASH=$(find /tmp/flash /tmp/v01 . -name v01.bin | head -1); ls -l "$FLASH"
-          FM1B_FLASH=$FLASH app/build/host/kosatka_host tests/v02_load.txt /tmp/flash
+          for V in v01:f15e429 v02:81ce710; do
+            N=${V%:*}
+            git worktree add -q /tmp/$N ${V#*:}
+            git -C /tmp/$N submodule update --init --recursive -q
+            (cd /tmp/$N && "$GITHUB_WORKSPACE/base/.venv/bin/python" base/tools/build.py app --host)
+            /tmp/$N/app/build/host/kosatka_host tests/${N}_save.txt /tmp/flash
+            FLASH=$(find /tmp/flash /tmp/$N . -name $N.bin | head -1); ls -l "$FLASH"
+            FM1B_FLASH=$FLASH app/build/host/kosatka_host tests/old_load.txt /tmp/flash
+          done
       - name: The FM-1 package
         run: base/.venv/bin/python base/tools/build.py app && ls -l app/build/*.fwsc
       - name: The package in the FM-1 emulator, both flash chips

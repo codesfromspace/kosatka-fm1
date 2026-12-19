@@ -66,7 +66,8 @@ def screen(keys, ms, chip="p25q80", flash=None):     # the LCD read back through
         out.append(s)
     return out
 
-EX = ["První tón", "Příliv", "Náhodná zahrada", "Euklid", "Poslíčci", "Temný dron", "Akordy", "Krajina"]
+EX = re.findall(r'^    \{"([^"]+)"', open("app/core/kos_examples.h").read(), re.M)
+OWN = len(EX) - 1                        # from the song it starts on, so many clicks to the first place of the player's own
 print("== every example plays, at the FM-1's 360 MHz")
 for i, n in enumerate(EX):
     r = bench(f"300:pot:1023,900:e6:{i - 1:+d},1500:PLAY,1600:PLAY^", 11000)
@@ -79,7 +80,7 @@ for i, n in enumerate(EX):
 print("== the busiest one at 240 BPM with the dark timbre up, on a slower and slower chip")
 limit = None
 for mhz in (360, 240, 120, 72, 48, 36, 24, 16, 12):
-    r = bench("300:pot:1023,900:e6:+6,1200:e0:+90,1300:e1:+8,1500:PLAY,1600:PLAY^", 8000, mhz=mhz)
+    r = bench(f"300:pot:1023,900:e6:+{EX.index('Podzemí') - 1},1200:e0:+90,1300:e1:+8,1500:PLAY,1600:PLAY^", 8000, mhz=mhz)
     l = late(r["pcm"]) if r else -1
     print(f"        {mhz} MHz: {l} audio blocks late, {len(r['pcm']) / 88200 if r else 0:.1f} s of sound")
     if l == 0:
@@ -91,7 +92,7 @@ for chip in ("p25q80", "uc25hq80"):
     print(f"== typed on the keys, saved, switched off and on: {chip}")
     with tempfile.TemporaryDirectory() as d:
         f, t, keys = d + "/flash.bin", 900, []
-        keys += [f"{t}:e6:+7"]
+        keys += [f"{t}:e6:+{OWN}"]
         for k in ("n8", "n25", "n10", "n25"):            # D, the digits, 4, the letters
             t += 200
             keys += [f"{t}:{k}", f"{t + 80}:{k}^"]
@@ -104,5 +105,13 @@ for chip in ("p25q80", "uc25hq80"):
 s = screen("300:pot:1023,1500:PLAY,1600:PLAY^", 6000)
 print("== the screen while Příliv plays\n" + "\n".join("        |" + l + "|" for l in s))
 check(sum(l.count("\u25a1") for l in s) == 0, "every cell of the screen is a whole character")
+print("== the manual, a lesson and other colours, opened with the keys T, U and V")
+for k, name, where, what in (("n16", "manual", 0, "Nápověda 1/"), ("n18", "lessons", 0, "Lekce 1/"), ("n19", "colours", 14, "Barvy 1/")):
+    s = screen(f"900:n25,1000:n25^,1200:{k},1300:{k}^" + (",1500:e3:+1" if name == "colours" else ""), 2600)
+    if name == "colours":
+        what = "Barvy 2/"
+    if not s[where].startswith(what):
+        print("\n".join("        |" + l + "|" for l in s))
+    check(s[where].startswith(what) and not any("\u25a1" in l for l in s), f"{name}: {s[where].strip()!r}")
 print(f"{fails} FAILED" if fails else "ALL PASS")
 sys.exit(fails != 0)

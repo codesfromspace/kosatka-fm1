@@ -1,4 +1,4 @@
-# 0.1: D4 typed into its first own place and saved; its flash kept for tests/v02_load.txt
+# 0.1: D4 typed into its first own place and saved; its flash kept for tests/old_load.txt
 wait 900
 turn PRESET 5
 wait 50
