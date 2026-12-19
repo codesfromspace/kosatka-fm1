@@ -22,6 +22,18 @@ def bench(keys, ms, chip="p25q80", mhz=360, flash=None):
         a = array.array("h", open(d + "/w", "rb").read())
         return json.load(open(d + "/j")) | {"pcm": a}
 
+def late(a, half=256):                   # audio halves played a second time: the render had not refilled them
+    fr = memoryview(a.tobytes()).cast("i")                # stereo frames
+    n, run, i = 0, 0, 2 * half
+    while i < len(fr):
+        run = run + 1 if fr[i] == fr[i - 2 * half] else 0
+        if run == half:
+            b = a[2 * (i - half + 1):2 * (i + 1)]
+            n += max(b) - min(b) > 8                      # silence repeats itself honestly
+            run = 0
+        i += 1
+    return n
+
 def level(a, t0):                        # peak and rms from t0 s on, of 1.0
     b = a[int(t0 * 88200):]
     return max(map(abs, b), default=0) / 32768, math.sqrt(sum(x * x for x in b) / max(1, len(b))) / 32768
@@ -62,14 +74,15 @@ for i, n in enumerate(EX):
         check(False, n)
         continue
     p, q = level(r["pcm"], 2)
-    check(r["starvedHalves"] == 0 and q > 0.004 and p < 1, f"{n}: peak {p:.2f}, rms {q:.3f}, {r['starvedHalves']} audio blocks late")
+    l, sec = late(r["pcm"]), len(r["pcm"]) / 88200
+    check(l == 0 and q > 0.004 and p < 1 and sec > 10, f"{n}: peak {p:.2f}, rms {q:.3f}, {l} audio blocks late, {sec:.1f} s of sound")
 print("== the busiest one at 240 BPM with the dark timbre up, on a slower and slower chip")
 limit = None
 for mhz in (360, 240, 160, 120, 96, 72):
     r = bench("300:pot:1023,900:e6:+4,1200:e0:+90,1300:e1:+8,1500:PLAY,1600:PLAY^", 8000, mhz=mhz)
-    late = r["starvedHalves"] if r else -1
-    print(f"        {mhz} MHz: {late} audio blocks late")
-    if late == 0:
+    l = late(r["pcm"]) if r else -1
+    print(f"        {mhz} MHz: {l} audio blocks late, {len(r['pcm']) / 88200 if r else 0:.1f} s of sound")
+    if l == 0:
         limit = mhz
     else:
         break
